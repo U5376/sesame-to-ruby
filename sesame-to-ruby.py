@@ -438,8 +438,8 @@ class EpubProcessor:
         # 搜索框下拉词条: 内存记忆为主 不自动保存 仅手动保存(自定义搜索对话框或主程序保存按钮)时写入config
         self.text_search_terms, self.style_filter_terms = [], []
         self.text_search_history, self.style_filter_history = [], []
-        self.replace_history = []  # 替换框独立历史(关class窗口局部落盘[SearchBox].replace_history)
-        self._search_state = {'replace_mode': False, 'global_match': False}  # 替换模式/全局匹配状态记忆
+        self.replace_history = []  # 替换框独立历史(关class窗口局部落盘[ClassListState].replace_history)
+        self._search_state = {'replace_mode': False, 'global_match': False, 'toc_mode': 'collapsed', 'chapter_only': False}  # class_list预览状态记忆
         self.log_level_var = self._settings_vars_dict.setdefault('log_level', tk.StringVar(value="info"))
         self.load_app_settings()
         recorder = self.win_size.setup(root, "main", "350x620+600+160")
@@ -1238,20 +1238,22 @@ class EpubProcessor:
 
     def save_app_settings(self, return_config=False):
         """保存到配置文件，或返回ConfigParser对象"""
-        config = configparser.ConfigParser()
+        config = configparser.ConfigParser(interpolation=None)  # 关闭插值: 词条/正则值含%时__setitem__会抛invalid interpolation syntax(读取侧早已同款关闭)
         config['AppSettings'] = {k: str(v.get()) for k, v in self._settings_vars_dict.items()}
         if self.win_size._states: self.win_size.save(config)
         if entries := getattr(self, 'excluded_toc_entries', []):
             config['ExcludeTocEntries'] = {str(i): f"{t}|{h}" for i, (t, h) in enumerate(entries)}
-        if getattr(self, 'text_search_terms', None) or getattr(self, 'style_filter_terms', None) or getattr(self, 'tag_menu_terms', None) \
-                or getattr(self, 'text_search_history', None) or getattr(self, 'replace_history', None):
-            config['SearchBox'] = {'text_terms': ClassList.write_terms(self.text_search_terms),
-                                   'style_terms': ClassList.write_terms(self.style_filter_terms),
-                                   'tag_terms': ClassList.write_terms(getattr(self, 'tag_menu_terms', None) or ['h3','p','span']),
-                                   'search_history': ClassList.write_terms(getattr(self, 'text_search_history', [])[-10:]),
-                                   'replace_history': ClassList.write_terms(getattr(self, 'replace_history', [])[-10:]),
-                                   'replace_mode': '1' if getattr(self, '_search_state', {}).get('replace_mode') else '0',
-                                   'global_match': '1' if getattr(self, '_search_state', {}).get('global_match') else '0'}
+        _ps = getattr(self, '_search_state', {})
+        config['ClassListState'] = {'text_terms': ClassList.write_terms(self.text_search_terms),
+                                    'style_terms': ClassList.write_terms(self.style_filter_terms),
+                                    'style_history': ClassList.write_terms(getattr(self, 'style_filter_history', [])[-10:]),
+                                    'tag_terms': ClassList.write_terms(getattr(self, 'tag_menu_terms', None) or ['h3','p','span']),
+                                    'search_history': ClassList.write_terms(getattr(self, 'text_search_history', [])[-10:]),
+                                    'replace_history': ClassList.write_terms(getattr(self, 'replace_history', [])[-10:]),
+                                    'replace_mode': '1' if _ps.get('replace_mode') else '0',
+                                    'global_match': '1' if _ps.get('global_match') else '0',
+                                    'toc_mode': _ps.get('toc_mode') or 'collapsed',
+                                    'image_scope': 'chapter' if _ps.get('chapter_only') else 'global'}
         if return_config: return config
         try:
             import io
@@ -1275,14 +1277,18 @@ class EpubProcessor:
                         var.set(sec.getboolean(name) if isinstance(var, tk.BooleanVar) else sec[name])
             if 'ExcludeTocEntries' in config:
                 self.excluded_toc_entries = [tuple(v.split('|', 1)) for _, v in config.items('ExcludeTocEntries') if '|' in v]
-            if 'SearchBox' in config:
-                self.text_search_terms = ClassList.read_terms(config['SearchBox'].get('text_terms', ''))
-                self.style_filter_terms = ClassList.read_terms(config['SearchBox'].get('style_terms', ''))
-                self.tag_menu_terms = ClassList.read_terms(config['SearchBox'].get('tag_terms', '')) or ['h3', 'p', 'span']
-                self.text_search_history = ClassList.read_terms(config['SearchBox'].get('search_history', ''))
-                self.replace_history = ClassList.read_terms(config['SearchBox'].get('replace_history', ''))
-                self._search_state = {'replace_mode': config['SearchBox'].getboolean('replace_mode', False),
-                                      'global_match': config['SearchBox'].getboolean('global_match', False)}
+            if 'ClassListState' in config:
+                sec = config['ClassListState']
+                self.text_search_terms = ClassList.read_terms(sec.get('text_terms', ''))
+                self.style_filter_terms = ClassList.read_terms(sec.get('style_terms', ''))
+                self.style_filter_history = ClassList.read_terms(sec.get('style_history', ''))
+                self.tag_menu_terms = ClassList.read_terms(sec.get('tag_terms', '')) or ['h3', 'p', 'span']
+                self.text_search_history = ClassList.read_terms(sec.get('search_history', ''))
+                self.replace_history = ClassList.read_terms(sec.get('replace_history', ''))
+                self._search_state = {'replace_mode': sec.getboolean('replace_mode', False),
+                                      'global_match': sec.getboolean('global_match', False),
+                                      'toc_mode': sec.get('toc_mode', 'collapsed'),
+                                      'chapter_only': sec.get('image_scope', 'global') == 'chapter'}
             if hasattr(self, 'regex_manager'): self.regex_manager.set_log_level(self.log_level_var.get())
             logger.info(f"加载配置:[{self.log_level_var.get()}] {self.config_file}")
         except Exception as e: logger.error(f"加载配置失败: {e}")
