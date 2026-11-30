@@ -498,6 +498,8 @@ class EpubNCXGenerator:
         if not sub_chapters or not (ps := EpubNCXGenerator.find_nav_path(opf_path)): return 0
         # 有锚点按文件名定位父节点, 无锚点(None)由inject头部插入分支处理
         target_fn = Path(parent_href.split('#')[0]).name if parent_href else None
+        # 同一文件常有多条锚点条目(每节一条), 只按文件名定位会永远命中第一条, 故带锚点时优先精确定位该条目
+        target_anc = parent_href.split('#', 1)[1] if (parent_href and '#' in parent_href) else None
         added_this_time = 0
         # 文档级去重键(标题, 去锚点文件名)
         s_key = lambda s: (s['title'].strip(), Path(s['href'].split('#')[0]).name)
@@ -511,8 +513,9 @@ class EpubNCXGenerator:
             for s in _all_subs:
                 if s_key(s) in dup: logger.opt(colors=True).debug(f"<r>ncx去重跳过</r> <w>标题: {s['title']}, 路径: {s['href']}</w>")
             sub_chapters = [s for s in _all_subs if s_key(s) not in dup]
-            def inject(nodes):
+            def inject(nodes, exact=False):
                 # 递归查找锚点节点并相对插入; 锚点为None时头部插入nodes最前面(仅顶层调用时nodes=entries)
+                # exact=True时按完整href(含锚点)精确匹配, 用于同一文件存在多条锚点条目时定位真正的那一条
                 if target_fn is None: # 无锚点(None)头部插入 按sub_chapters原序插到头部(2级挂靠前一条1级,无则退化顶级)
                     cur, top = None, 0 # cur:前一条1级条目(2级挂靠对象), top:头部插入位置索引(仅1级推进)
                     for s in sub_chapters:
@@ -521,7 +524,9 @@ class EpubNCXGenerator:
                         else: cur.setdefault('children', []).append(new) # 2级: 挂靠前一条1级条目
                     return len(sub_chapters)
                 for i, n in enumerate(nodes):
-                    if Path(n['href'].split('#')[0]).name == target_fn:
+                    anc = n['href'].split('#', 1)[1] if '#' in n['href'] else None
+                    matched = (anc == target_anc) if exact else (Path(n['href'].split('#')[0]).name == target_fn)
+                    if matched:
                         cur, idx, cnt = n, i + 1, 0 # cur:当前父节点, idx:插入位置索引
                         for s in sub_chapters:
                             new = {'id': s['id'], 'title': BeautifulSoup(s['title'], 'html.parser').get_text(strip=True), 
@@ -531,8 +536,13 @@ class EpubNCXGenerator:
                             else: cur.setdefault('children', []).append(new) # 2级: 插入当前父节点下 增加容错防御
                             cnt += 1
                         return cnt
-                    if n.get('children') and (res := inject(n['children'])) is not None: return res
-            if sub_chapters and (cnt := inject(entries)) is not None:
+                    if n.get('children') and (res := inject(n['children'], exact)) is not None: return res
+            # 先精确匹配锚点条目, 未命中再退回按文件名定位(兼容锚点已被修正/迁移的情况)
+            cnt = None
+            if sub_chapters:
+                cnt = inject(entries, True) if target_anc else None
+                if cnt is None: cnt = inject(entries)
+            if cnt is not None:
                 nx_p.write_text(EpubNCXGenerator._create_ncx_content(EpubNCXGenerator._get_uid_from_opf(opf_path), entries, 
                                 EpubNCXGenerator._get_book_title_from_opf(opf_path)), 'utf-8')
                 logger.opt(colors=True).debug(f"<g>ncx:在 {target_fn}</> 后续追加 {cnt} 个章节" if target_fn else f"<y>ncx:目录头部(无锚点)</>追加 {cnt} 个章节")
@@ -551,7 +561,10 @@ class EpubNCXGenerator:
             for s in _all_subs:
                 if s_key(s) in n_exist: logger.opt(colors=True).debug(f"<r>nav去重跳过</r> <w>标题: {s['title']}, 路径: {s['href']}</w>")
             sub_chapters = [s for s in _all_subs if s_key(s) not in n_exist]
-            if target_fn and sub_chapters and toc_nav and (ta := toc_nav.find('a', href=lambda h: h and Path(h.split('#')[0]).name == target_fn)) and (cur_li := ta.parent):
+            # 同一文件多条锚点条目时优先命中锚点一致的那一条, 否则退回第一条同名文件条目
+            _same = [a for a in toc_nav.find_all('a', href=True) if Path(a['href'].split('#')[0]).name == target_fn] if (target_fn and toc_nav) else []
+            ta = next((a for a in _same if target_anc and (a['href'].split('#', 1)[1] if '#' in a['href'] else None) == target_anc), _same[0] if _same else None)
+            if target_fn and sub_chapters and toc_nav and ta and (cur_li := ta.parent):
                 cur_ol, cnt = cur_li.find(['ol', 'ul']), 0
                 for s in sub_chapters:
                     (nl := sp.new_tag('li')).append(sp.new_tag('a', href=rel(s['href']), string=s['title'])) # href经rel()转换
@@ -582,6 +595,43 @@ class EpubNCXGenerator:
                     logger.opt(colors=True).debug(f"<w>nav:目录头部(无锚点)</>追加 {cnt} 个章节")
                     added_this_time = max(added_this_time, cnt)
         return added_this_time # 返回给外层循环累计
+
+    @staticmethod
+    def remap_anchor_hrefs(opf_path, src_href, id_to_href):
+        """xhtml按锚点分割后, 把目录中指向 src_href#id 的条目重定向到 id_to_href[id] 对应文件(锚点保留)
+        id_to_href只含实际迁移到新文件的项(留在原文件的锚点不必改写), 返回改写条数"""
+        if not id_to_href or not (ps := EpubNCXGenerator.find_nav_path(opf_path)): return 0
+        src_name = Path(src_href.split('#')[0]).name if src_href else None
+        if not src_name: return 0
+        cnt = 0
+        # ncx: 文本级替换content src(与fix_ncx_paths同风格, 无结构改动时不重建navMap)
+        if (nx_p := ps.get('ncx')) and nx_p.exists():
+            text = nx_p.read_text('utf-8')
+            def replace_src(m):
+                nonlocal cnt
+                s_p, *anc = m.group(1).split('#', 1) # 拆出去锚点的文件名与锚点
+                if not anc or Path(s_p).name != src_name or (new := id_to_href.get(anc[0])) is None: return m.group(0)
+                cnt += 1
+                logger.debug(f"目录锚点迁移: {m.group(1)} -> {new}#{anc[0]}")
+                return f'src="{new}#{anc[0]}"'
+            new_text = re.sub(r'src="([^"]+)"', replace_src, text)
+            if new_text != text: nx_p.write_text(new_text, 'utf-8')
+        # nav: bs4改写a标签href(需转换成相对nav文档的路径)
+        if (nv_p := ps.get('nav')) and nv_p.exists():
+            sp = BeautifulSoup(nv_p.read_text('utf-8'), 'html.parser')
+            opf_dir, n_changed = Path(opf_path).parent.resolve(), 0
+            for a in sp.find_all('a', href=True):
+                s_p, *anc = a['href'].split('#', 1)
+                if not anc or Path(s_p).name != src_name or (new := id_to_href.get(anc[0])) is None: continue
+                try: rel = (opf_dir / new).resolve().relative_to(nv_p.parent.resolve()).as_posix()
+                except ValueError: continue # 跨盘符等异常路径跳过
+                a['href'] = f"{rel}#{anc[0]}"
+                n_changed += 1
+            if n_changed:
+                nv_p.write_text(sp.decode(formatter='html'), 'utf-8')
+                cnt += n_changed
+                logger.debug(f"nav锚点迁移: {n_changed} 条")
+        return cnt
 
     @staticmethod
     def _parse_ncx_to_entries(ncx_path, ncx_text=None):

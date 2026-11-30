@@ -1049,19 +1049,51 @@ class EpubProcessor:
         t = soup.get_text().replace('\u3000', ' ').replace('\xa0', ' ').strip() # 直接取 text，并处理全角/半角空格
         return ' '.join(t.split()) # 将多个连续空格合并为一个
 
+    @staticmethod
+    def _anchor_of(href):
+        """取href内的锚点(无锚点返回None)"""
+        return href.split('#', 1)[1] if (href and '#' in href) else None
+
+    @staticmethod
+    def _split_dests(hf, opf_dir, count, is_empty_prefix, cur_h):
+        """分段目标文件(OPF相对路径): 首段复用原文件时为原文件, 其余为 _spt_ 序列文件"""
+        return [cur_h if (i == 0 and is_empty_prefix) else
+                (hf.parent / f"{hf.stem}_spt_{(i if is_empty_prefix else i + 1):03d}.xhtml").relative_to(opf_dir).as_posix()
+                for i in range(count)]
+
+    def _map_split_anchors(self, raw, file_ents, starts, dests, cur_h):
+        """既有目录条目的锚点 -> 分割后的目标文件(仅返回真正迁移到spt文件的锚点)
+        分割后原文件不再包含这些id, 不迁移既会变成死链又会与新条目重复"""
+        moved = {}
+        for e in file_ents:
+            if not (anc := self._anchor_of(e['href'])): continue
+            pos = raw.find(f'id="{anc}"') if raw else -1
+            if pos < 0 and raw: pos = raw.find(f"id='{anc}'")
+            if pos < 0: continue # 锚点在正文里找不到(死锚点) 交给原有逻辑保留
+            if not starts or pos < starts[0]: continue # 首个匹配条目前的首部留在原文件(无匹配时整份留在原文件), 锚点不迁移
+            seg = max(i for i, s in enumerate(starts) if s <= pos) # 定位所属分段(上面已保证 pos >= starts[0])
+            if seg < len(dests) and dests[seg] != cur_h: moved[anc] = dests[seg]
+        return moved
+
     def _internal_split_logic(self, patterns, current_toc, temp_dir, split_rules=None):
         """章节分割预览逻辑"""
         try: rules = re.compile("|".join(f"(?:{p})" for p in patterns))
         except: return None
         if not hasattr(self, "_fcache"): self._fcache = {}
         opf, new_toc, dep, s_rules = self._get_opf_path(Path(temp_dir)), [], 0, split_rules or []
-        lookup = {t['href'].split('#')[0].split('/')[-1]: t for t in current_toc}
+        # 按文件名归组保留全部条目: 同一xhtml常被多条锚点条目拆成多节, 按文件名建单值字典会丢掉其余条目
+        by_file = {}
+        for t in current_toc: by_file.setdefault(Path(t['href'].split('#')[0]).name, []).append(t)
         # nav/ncx为目录文档而非正文 排除避免正则命中landmarks等结构切坏nav(如里程碑标题)
         meta_files = {p for p in EpubNCXGenerator.find_nav_path(opf).values() if p}
         seen = set()  # (title, href)去重: 首行复用原文件时正则条目可能与既有条目(如あとがき自动补全)完全相同
         for hf in self._get_spine_ordered_files(opf):
             if hf.resolve() in meta_files: continue
-            if (n := hf.name) in lookup: new_toc.append(e := lookup.pop(n)); dep = e.get('depth', 0); seen.add((e.get('title', ''), e['href']))
+            n = hf.name; file_ents = by_file.pop(n, [])
+            added = [dict(e) for e in file_ents] # 副本入列, 不改调用方的_init_toc
+            new_toc.extend(added)
+            if added: dep = added[-1].get('depth', 0) # 以最后一条的层级为子级基准
+            seen.update((e.get('title', ''), e['href']) for e in added)
             if not hf.exists(): continue
             if n not in self._fcache: self._fcache[n] = hf.read_text('utf-8', 'ignore')
             c = self._fcache[n]
@@ -1077,61 +1109,83 @@ class EpubProcessor:
             pre = c[body_end:starts[0]]
             is_empty_prefix = not re.sub(r'&#?\w+;|\s+', '', re.sub(r'<[^>]+>', '', pre)) and not re.search(r'<(img|image|svg)\b', pre, re.I)
             cur_h = hf.relative_to(opf.parent).as_posix()
+            dests = self._split_dests(hf, opf.parent, len(ms), is_empty_prefix, cur_h)
+            moved = self._map_split_anchors(c, file_ents, starts, dests, cur_h)
+            # 预览侧同步锚点迁移(仅改入列副本) 并统计已被既有条目覆盖的分段, 与_apply_regex_split保持一致
+            for e in added:
+                if (anc := self._anchor_of(e['href'])) in moved: e['href'] = f"{moved[anc]}#{anc}"
+            covered = {(moved.get(a, cur_h) if (a := self._anchor_of(e['href'])) else cur_h) for e in file_ents}
             for i, m in enumerate(ms):
                 # 匹配层级(1=同级, 2=子级)，计算相对深度
                 matched = m.group()
                 lvl = next((r[2] for r in s_rules if re.search(f"(?:{r[0]})", matched)), 2)
                 # 支持正则多捕获组提取拼合成标题(区分有无捕获组)
                 t_clean = self._clean_title(" ".join(g for g in m.groups() if g and g.strip())) if m.groups() else self._clean_title(matched)
-                # 判定：如果是首行重复则复用原文件路径，否则生成spt序列文件
-                use_orig = (i == 0 and is_empty_prefix)
-                spt_idx = i if is_empty_prefix else i + 1
-                href = cur_h if use_orig else f"{hf.stem}_spt_{spt_idx:03d}.xhtml"
+                href = dests[i]
+                if href in covered: continue # 该分段已有目录条目(锚点已迁移) 不再追加重复条目
                 if (t_f := (t_clean or f"空条目 父级第{i+1}次分割", href)) not in seen:  # 跳过与既有条目完全相同的正则条目
                     seen.add(t_f)
                     new_toc.append({'title': t_f[0], 'href': href, 'depth': dep + lvl - 1})
-        for remain_node in lookup.values(): new_toc.append(remain_node) # 保留失效条目
+        for remain in by_file.values(): new_toc.extend(remain) # 保留失效条目
         return new_toc
 
     def _apply_regex_split(self, temp_dir, current_toc=None):
         """正则匹配子章节追加分割逻辑"""
         if not (rules := getattr(self, '_split_rules', [])): return current_toc
         opf_p, total = self._get_opf_path(Path(temp_dir)), 0
+        n_split = n_seg = n_moved = 0 # 分割文件数/分段数/目录条目重定向数(仅统计用, 便于日志区分"没新增条目"与"没分割")
         # nav/ncx为目录文档而非正文 排除避免正则命中landmarks等结构切坏nav(如里程碑标题)
         meta_files = {p for p in EpubNCXGenerator.find_nav_path(opf_p).values() if p}
-        # 锚点按spine顺序向前寻找(命中lookup才更新), 找不到保持None走目录头部插入
+        # 锚点按spine顺序向前寻找(命中条目才更新), 找不到保持None走目录头部插入
         last_href = None
         regex = re.compile("|".join(f"(?:{r[0]})" for r in rules if r))
-        lookup = {Path(t['href'].split('#')[0]).name: t for t in (current_toc or [])}
+        # 按文件名归组保留全部条目: 同一xhtml常被多条锚点条目拆成多节, 按文件名建单值字典会丢掉同文件的其余条目
+        by_file = {}
+        for t in (current_toc or []): by_file.setdefault(Path(t['href'].split('#')[0]).name, []).append(t)
         TPL = ('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n\n'
                '<html xml:lang="{l}" xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">\n'
                '<head>\n<title>{t}</title>\n<link href="../css/style.css" rel="stylesheet" type="text/css"/>\n</head>\n'
                '<body>\n{c}\n</body>\n</html>')
         for hf in self._get_spine_ordered_files(opf_p):
             if hf.resolve() in meta_files: continue
-            if (n := hf.name) in lookup:
-                last_href = lookup[n]['href']; logger.opt(colors=True).debug(f"<e>父级起始锚点:</> {n} -> {last_href}")
-            raw = hf.read_text('utf-8', 'ignore')
+            n = hf.name; file_ents = by_file.get(n, [])
+            raw = hf.read_text('utf-8', 'ignore') if hf.exists() else None
+            ms = list(regex.finditer(raw)) if raw else []
+            cur_h = hf.relative_to(opf_p.parent).as_posix()
+            starts, dests, moved, is_empty_prefix = [], [], {}, False
+            if ms:
+                # 安全回退机制:找最近的\n或块级标签，且绝对不超越body的起点
+                body_m = re.search(r'<body[^>]*>', raw, re.I)
+                body_end = body_m.end() if body_m else 0
+                for m in ms:
+                    nl, blks = raw.rfind('\n', 0, m.start()) + 1, list(re.finditer(r'<(?:p|div|h[1-6]|li|section|article)\b', raw[:m.start()], re.I))
+                    starts.append(max(nl, blks[-1].start() if blks else 0, body_end))
+                # 首行判定:剥离标签/实体/空白后无文本，且无图片标签，则视为首部与章节重合 会跳过br跟空标签(判定跳过不代表会删除这些标签)
+                pre = raw[body_end:starts[0]]
+                is_empty_prefix = not re.sub(r'&#?\w+;|\s+', '', re.sub(r'<[^>]+>', '', pre)) and not re.search(r'<(img|image|svg)\b', pre, re.I)
+                dests = self._split_dests(hf, opf_p.parent, len(ms), is_empty_prefix, cur_h)
+                # 既有条目的锚点在分割后落到spt文件里: 先迁移目录, 否则旧锚点变死链且与新条目重复
+                moved = self._map_split_anchors(raw, file_ents, starts, dests, cur_h)
+            # 已被既有目录条目覆盖的分段(迁移前指向原文件, 迁移后指向spt文件), 这些分段不再追加重复条目
+            covered = {(moved.get(a, cur_h) if (a := self._anchor_of(e['href'])) else cur_h) for e in file_ents}
+            if file_ents:
+                # 插入基准: 本文件最后一条目录条目; 锚点已迁移时基准同步到迁移后的href(insert_sub_chapters按完整href精确定位)
+                pe = file_ents[-1]; anc = self._anchor_of(pe['href'])
+                last_href = f"{moved[anc]}#{anc}" if anc in moved else pe['href']
+                logger.opt(colors=True).debug(f"<e>父级起始锚点:</> {n} -> {last_href}")
             # 锚点为None不再跳过,允许目录为空,进行分割并以头部插入创建第一条条目
-            if not (ms := list(regex.finditer(raw))): continue
+            if not ms: continue
             # 提取元数据：如果原文件有则用原文件的，没有则默认 ja
             title = (re.search(r'<title>(.*?)</title>', raw, re.I) or [0, "Chapter"])[1]
             lang = (re.search(r'xml:lang="(.*?)"', raw, re.I) or [0, "ja"])[1]
+            if moved: EpubNCXGenerator.remap_anchor_hrefs(opf_p, cur_h, moved) # 目录锚点跟随内容迁移(ncx/nav各写一次)
+            n_split, n_seg, n_moved = n_split + 1, n_seg + len(ms), n_moved + len(moved)
             logger.opt(colors=True).debug(f"<w>正在分割文件: {n} | 当前锚点: {last_href or '<y>(无锚点→目录头部)</y>'}</>")
-            # 安全回退机制:找最近的\n或块级标签，且绝对不超越body的起点
-            body_m = re.search(r'<body[^>]*>', raw, re.I)
-            body_end = body_m.end() if body_m else 0
-            starts = []
-            for m in ms:
-                nl, blks = raw.rfind('\n', 0, m.start()) + 1, list(re.finditer(r'<(?:p|div|h[1-6]|li|section|article)\b', raw[:m.start()], re.I))
-                starts.append(max(nl, blks[-1].start() if blks else 0, body_end))
-            # 首行判定:剥离标签/实体/空白后无文本，且无图片标签，则视为首部与章节重合 会跳过br跟空标签(判定跳过不代表会删除这些标签)
-            pre = raw[body_end:starts[0]]
-            is_empty_prefix = not re.sub(r'&#?\w+;|\s+', '', re.sub(r'<[^>]+>', '', pre)) and not re.search(r'<(img|image|svg)\b', pre, re.I)
-            ivs, cur_h, subs = starts + [len(raw)], hf.relative_to(opf_p.parent).as_posix(), []
+            ivs, subs = starts + [len(raw)], []
             # 若首部为空 沿用原文件.否则仅保留匹配条目前的内容，匹配条目后的内容正常切割出新文件
             hf.write_text(raw[:ivs[1 if is_empty_prefix else 0]].split("</body>")[0] + "\n</body>\n</html>", 'utf-8')
             # 依规则原序提取子章节信息 (1=同级/父, 2=子级)
+            created = [] # 新建的spt文件(与目录条目分开收集: 分段已有目录条目时条目跳过, 但文件仍要登记进OPF)
             for i, m in enumerate(ms):
                 # 直接从 rules 匹配层级 (r[0]=pattern, r[2]=level)，匹配不到则默认为 2
                 depth = next((r[2] for r in rules if re.search(f"(?:{r[0]})", m.group())), 2)
@@ -1142,27 +1196,29 @@ class EpubProcessor:
                 use_orig = (i == 0 and is_empty_prefix)
                 spt_idx = i if is_empty_prefix else i + 1 # 动态调整spt序号
                 sid = f"{hf.stem}_s0" if use_orig else f"{hf.stem}_spt_{spt_idx:03d}"
-                shref = cur_h if use_orig else (hf.parent / f"{sid}.xhtml").relative_to(opf_p.parent).as_posix()
+                shref = dests[i]
                 if not use_orig:
                     (hf.parent / f"{sid}.xhtml").write_text(TPL.format(l=lang, t=title, c=raw[ivs[i]:ivs[i+1]].split("</body>")[0].strip()), 'utf-8')
-                # 去重后日志输出存在有nav没条目，ncx有条目的情况
-                if use_orig and lookup.get(n, {}).get('title', '') == t_clean:
-                    logger.opt(colors=True).debug(f"<r>跳过重复条目(首行复用):</r> <w>标题={t_clean}, 文件={n}, 与既有目录条目完全一致</w>")
+                    created.append({'id': sid.replace('.', '_'), 'href': shref})
+                # 该分段已有目录条目(原锚点条目, 已迁移到同一文件) 再追加就重复了
+                if shref in covered:
+                    logger.opt(colors=True).debug(f"<r>跳过重复条目(该分段已有目录条目):</r> <w>标题={t_clean}, 文件={shref}</w>")
                     continue
                 s = {'id': sid.replace('.', '_'), 'href': shref, 'title': t_clean, 'depth': depth}
                 subs.append(s)
                 logger.debug(f"匹配条目{'(首行复用)' if use_orig else ''}: 标题={s['title']}, 层级={s['depth']}, 文件={shref.split('/')[-1]}")
-            if not subs: continue  # 全部跳过时无需写回OPF/目录, 且规避下方subs[-1]取默认值越界
-            # OPF 原位插入(Manifest 紧跟原文件，Spine 保持顺序)
-            soup = BeautifulSoup(opf_p.read_text('utf-8'), 'xml')
-            if (old_it := soup.find('item', href=cur_h)) and (old_rf := soup.find('itemref', idref=old_it['id'])):
-                for s in subs:
-                    if s['href'] != cur_h and not soup.find('item', id=s['id']):
-                        old_it.insert_after(ni := soup.new_tag('item', id=s['id'], href=s['href'], **{'media-type': 'application/xhtml+xml'}))
-                        old_it = ni
-                for s in reversed(subs):
-                    if s['href'] != cur_h: old_rf.insert_after(soup.new_tag('itemref', idref=s['id']))
-                opf_p.write_text(str(soup), 'utf-8')
+            # OPF 原位插入(Manifest 紧跟原文件，Spine 保持顺序) 按创建的spt文件登记, 与目录条目是否追加无关
+            if created:
+                soup = BeautifulSoup(opf_p.read_text('utf-8'), 'xml')
+                if (old_it := soup.find('item', href=cur_h)) and (old_rf := soup.find('itemref', idref=old_it['id'])):
+                    for c in created:
+                        if not soup.find('item', id=c['id']):
+                            old_it.insert_after(ni := soup.new_tag('item', id=c['id'], href=c['href'], **{'media-type': 'application/xhtml+xml'}))
+                            old_it = ni
+                    for c in reversed(created):
+                        old_rf.insert_after(soup.new_tag('itemref', idref=c['id']))
+                    opf_p.write_text(str(soup), 'utf-8')
+            if not subs: continue  # 无可追加条目时跳过目录插入(规避subs[-1]取默认值越界), 文件与OPF已在上方处理
             try:
                 # last_href为None时insert_sub_chapters走无锚点头部插入
                 if (added := EpubNCXGenerator.insert_sub_chapters(opf_p, last_href, subs)):
@@ -1175,6 +1231,7 @@ class EpubProcessor:
                         logger.opt(colors=True).debug(f"<w>锚点更新(同级)</>: {old_h} -> {last_href} (新增 {added} 章节)")
             except Exception as e: logger.error(f"插入章节失败: {e}")
         if total > 0: logger.info(f"追加/分割章节完成: 共 {total} 条子章节")
+        elif n_split: logger.info(f"分割章节完成: {n_split} 个文件切成 {n_seg} 段, 目录条目重定向 {n_moved} 条(该批分段已有目录条目, 未新增)")
         return current_toc
 
     def show_exclude_list_dialog(self):
