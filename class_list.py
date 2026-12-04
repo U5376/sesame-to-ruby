@@ -1,6 +1,8 @@
 import atexit
+import bisect
 import configparser
 import struct
+import weakref
 import zlib
 import json
 import os
@@ -23,6 +25,100 @@ import lxml.html
 from bs4 import BeautifulSoup, NavigableString
 from loguru import logger
 from tkinterdnd2 import DND_FILES
+
+# ===== 搜索框历史项删除: 全局只绑一次 <Delete>/<Button-3>, 按指针命中分发到已登记的搜索框 =====
+# (旧写法每个预览窗各加2条全局绑定且关窗不注销: 绑定累积 + 闭包一直持有ClassList实例致内存不释放)
+_HIST_DEL_TARGETS = {}  # id(combo) -> (combo, weakref(ClassList))
+_HIST_DEL_BOUND = [False]
+
+
+def _hist_del_install(widget):
+    """安装全局按键分发(每个Tk解释器一次)"""
+    if _HIST_DEL_BOUND[0]: return
+    _HIST_DEL_BOUND[0] = True
+
+    def dispatch(px, py):
+        for key, (combo, ref) in list(_HIST_DEL_TARGETS.items()):
+            owner = ref()
+            try:
+                if owner is None or not combo.winfo_exists():
+                    _HIST_DEL_TARGETS.pop(key, None); continue
+            except Exception:
+                _HIST_DEL_TARGETS.pop(key, None); continue
+            try:
+                if owner._hist_del_at(combo, int(px), int(py)): return "break"
+            except Exception:
+                pass
+
+    try: owner_w = widget._root()  # 绑到Tk根: 预览窗销毁时不会连同已注册命令一起删除
+    except Exception: owner_w = widget
+    cb = owner_w.register(dispatch)
+    for seq in ("<Button-3>", "<Delete>"):
+        widget.tk.call('bind', 'all', seq, f'+ [{cb} %X %Y]')  # %X/%Y=根坐标, 与弹层几何直接比
+
+
+def _float_pin_set(win, flags, key, on, btn=None):
+    """浮窗「固定/置顶」统一实现: 写状态 + 切 -topmost + 同步按钮配色(含Tcl异常兜底)
+    flags=状态字典(state 或局部 {"on": bool}); btn=None 用于建窗时只应用状态不切按钮"""
+    on = bool(on)
+    flags[key] = on
+    try: win.attributes('-topmost', on)
+    except tk.TclError: pass
+    if btn is not None:
+        try:
+            btn.config(bg=("#0078D4" if on else "#F0F0F0"), fg=("white" if on else "#555555"))
+            btn._base_bg, btn._base_fg = btn.cget('bg'), btn.cget('fg')  # 与_hover_btn共用悬停恢复基准
+        except Exception: pass
+    return on
+
+
+def _float_pin_toggle(win, flags, key, btn=None):
+    """切换浮窗固定/置顶态, 返回切换后的状态"""
+    return _float_pin_set(win, flags, key, not flags.get(key), btn)
+
+
+def _win_set_style(win, style):
+    """还原/设置窗口Win32样式(停靠用overrideredirect去掉了WS_THICKFRAME, 脱离后要还原)"""
+    try:
+        import ctypes
+        fr = win.wm_frame()
+        hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+        ctypes.windll.user32.SetWindowLongW(hwnd, -16, style)
+        ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x20)
+    except Exception: pass
+
+
+def _win_get_style(win):
+    try:
+        import ctypes
+        fr = win.wm_frame()
+        hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+        return ctypes.windll.user32.GetWindowLongW(hwnd, -16)
+    except Exception: return None
+
+
+def _win_set_owner(win, owner, topmost=False):
+    """Win32: 把win挂为owner的"所有者窗口"(GWLP_HWNDPARENT)。
+    overrideredirect的WS_POPUP窗口会被系统放在普通顶层窗口之上(表现为常驻置顶);
+    挂owner后归入owner的z序组: 只保证在owner之上 其他程序窗口可以正常覆盖它。
+    topmost=True时保留WS_EX_TOPMOST(置顶按钮开启); False时显式清除该位(彻底消除popup常驻置顶)"""
+    try:
+        import ctypes
+        fr = win.wm_frame(); hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+        if owner is None: oh = 0
+        else:
+            fr2 = owner.wm_frame(); oh = int(fr2, 16) if str(fr2).startswith('0x') else int(fr2)
+        ctypes.windll.user32.SetWindowLongPtrW(hwnd, -8, oh)  # GWLP_HWNDPARENT=-8
+        # 显式同步WS_EX_TOPMOST(0x00000008): topmost=False清除 解决overrideredirect popup常驻置顶
+        ex = ctypes.windll.user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE=-20
+        ex = (ex | 0x8) if topmost else (ex & ~0x8)
+        ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex)
+        ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x10 | 0x20)
+    except Exception: pass
+
+
+_IMG_CONV_EXE = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent))) / "image_converter.exe"
+
 
 class ClassList:
     ColorTerm = namedtuple('ColorTerm', 'color pattern raw name_only role exclude', defaults=(False, None, False))
@@ -55,6 +151,7 @@ class ClassList:
         self.all_items_refs, self.n_map, self.st = [], {"": ""}, {"#0": False, "count": False}
         self.preview_window = self.details_window = None
         self._preview_ctxs = []  # 已打开的预览窗上下文(默认复用最近存活窗 右键可强制新开)
+        self._toc_float_wins = []  # 独立浮窗目录窗口(层级: 始终在预览窗/主窗之上, 后弹出在上)
         self._preview_on_terms_changed = []  # 所有预览窗的词条刷新回调(多窗都要同步)
         self._after_ids = []
         self._running = True
@@ -69,6 +166,7 @@ class ClassList:
         self._img_warm_shared = set()
         self._warm_specs_shared = set()
         self._img_dims_shared = {}
+        self._img_mode_mem = "fitwin"  # 图片浮窗 适配窗口/100% 显示模式记忆(仅内存 不写配置 重启回默认)
         self._meta_cache = {}  # OPF/spine/封面/阅读序等只读元数据缓存 由_epub_cache_sig自动失效
         self._dragging = False # 拖入拖出 互斥锁
         self.sesame_root = Path(tempfile.gettempdir(), "sesame_cache"); self.sesame_root.mkdir(parents=True, exist_ok=True)
@@ -253,6 +351,48 @@ class ClassList:
         self._add_clear_btn(combo, on_clear)
         parent.bind("<Destroy>", lambda e: boxes_list.remove(combo) if combo in boxes_list else None, add="+")
 
+    def _bind_history_delete(self, combo):
+        """搜索框保留ttk原生下拉(性能/键盘/手感不变), 仅给自动历史加删除: 鼠标指向该项按Del 或 右键该项;
+        固定词条/分隔线不可删, 选中历史仍走原<<ComboboxSelected>>正常搜索跳转。
+        全局绑定只在首次装一次(见模块级_hist_del_install), 关窗自动摘除登记, 不随预览窗数量累积"""
+        _hist_del_install(combo)
+        _HIST_DEL_TARGETS[id(combo)] = (combo, weakref.ref(self))
+        combo.bind("<Destroy>", lambda e: _HIST_DEL_TARGETS.pop(id(combo), None), add="+")
+
+    def _hist_del_at(self, combo, px, py):
+        """指针根坐标命中该搜索框已展开下拉的历史项则删除(固定词条/分隔线不删), 返回是否处理
+
+        弹层Listbox由Tcl内部创建(Tkinter未登记), 只能走路径+winfo几何; 失败一律静默(功能失效不崩)"""
+        try:
+            pw = combo.tk.call('::ttk::combobox::PopdownWindow', str(combo))
+            if not int(combo.tk.call('winfo', 'ismapped', pw)): return False
+            kids = combo.tk.call('winfo', 'children', pw)
+            if not kids: return False
+            inner = combo.tk.call('winfo', 'children', kids[0])
+            lp = next((p for p in inner if str(p).endswith('.l')), None)
+            if not lp: return False
+            lx, ly = int(combo.tk.call('winfo', 'rootx', lp)), int(combo.tk.call('winfo', 'rooty', lp))
+            if not (lx <= px < lx + int(combo.tk.call('winfo', 'width', lp))
+                    and ly <= py < ly + int(combo.tk.call('winfo', 'height', lp))): return False
+            i = int(combo.tk.call(lp, 'index', f'@0,{py - ly}'))
+            vals = list(combo.cget('values'))
+            if not (0 <= i < len(vals)): return False
+            v = vals[i]
+            fixed = {t for t in (self._dropdown_term(x) for x in self.text_search_terms) if t}
+            if not v or v == self._SEP_LINE or v in fixed or v not in self.text_search_history: return False
+            self.text_search_history.remove(v)
+            self._refresh_search_boxes()
+            try: combo.tk.call(lp, 'delete', i)  # 已展开的弹层同步删行: 否则要重开下拉才看到变化
+            except Exception: pass
+            return True
+        except Exception:
+            return False
+
+    def _invalidate_file_order(self):
+        """文件树结构变化(增/删/移动)后作废文件全序缓存: 预览窗的章内范围/目录跟随依赖它"""
+        self._file_order_cache = None
+        self._file_rank_cache = None
+
     def _refresh_search_boxes(self):
         """刷新所有存活搜索/筛选下拉框的词条"""
         for boxes, terms in ((self._search_boxes, self._combo_values(self.text_search_terms, self.text_search_history)),
@@ -299,7 +439,11 @@ class ClassList:
             with io.StringIO() as buf:
                 cfg.write(buf)
                 out = buf.getvalue().strip()
-            if sep: out += '\n\n[RegexRules]' + rules
+            if sep:
+                # rules 是从 '[RegexRules]' 之后原样切出的尾段。旧写法整段保留后写文件又统一补 '\n',
+                # 导致每做一次局部保存尾部就多一个空行(实测44次保存=44空行)。
+                # 规范化段边界: 丢掉段首分隔换行和历史累积的段尾空行, 段内规则间空行原样保留 → 重复保存幂等
+                out += '\n\n[RegexRules]\n' + '\n'.join(rules.lstrip('\n').splitlines()).rstrip()
             self.config_file.write_text(out + '\n', encoding='utf-8')
             logger.info(f"搜索词条/预览窗保存(局部): {self.config_file}")
         except Exception as e: logger.error(f"保存搜索词条失败: {e}")
@@ -470,17 +614,294 @@ class ClassList:
             except tk.TclError as e:
                 logger.warning(f"主窗口销毁告警(可忽略): {e}")
         cw.protocol("WM_DELETE_WINDOW", on_class_list_close)
+        # ===== 停靠: 点"文件列表"→贴靠预览窗右侧(无标题栏,随预览窗移动/缩放), 状态随[WinSize]落盘 =====
+        _dock = {"on": str(self.win_size._states.get('class_list_docked') or '0') == '1',
+                 "win": None, "cid": None, "geom": None, "w": 600,
+                 "style": _win_get_style(cw)}  # 原始窗口样式: 脱离停靠后还原系统边框
         rec = self.win_size.setup(cw, "class_list_main", f"600x480+{self.root.winfo_x()+30}+{self.root.winfo_y()+30}", mode='cascade')
-        cw.bind('<Configure>', rec, add='+')
-        pw = ttk.PanedWindow(cw, orient="horizontal"); pw.pack(fill="both", expand=True)
+        cw.bind('<Configure>', lambda e: None if _dock["on"] else rec(e), add='+')  # 停靠中的几何不覆盖记忆
+        # 经典PanedWindow: ttk主题分隔条固定5px且改不动; 这里用2px但底色取主题面板色,
+        # 分隔条视觉上完全消失(不再有深灰线条突出到工具栏), 2px仍可拖动
+        try: _pane_bg = ttk.Style().lookup('TFrame', 'background') or '#F0F0F0'
+        except Exception: _pane_bg = '#F0F0F0'
+        pw = tk.PanedWindow(cw, orient="horizontal", sashwidth=2, sashrelief="flat", bg=_pane_bg, bd=0)
+        pw.pack(fill="both", expand=True)
+
+        # 独立窗口维持原样(系统标题栏+边框, 列表边框保留)
 
         # 左侧文件树
         lf, rf = ttk.Frame(pw, width=150), ttk.Frame(pw, width=330)
-        [pw.add(f, weight=w) for f, w in [(lf, 1), (rf, 0)]]
+        # 与原版 weight 1/0 同语义: 右栏宽度固定(默认≈306), 左栏吸收窗口多余宽度
+        pw.add(lf, stretch="always", minsize=180); pw.add(rf, stretch="never", minsize=200)
+        def _restore_class_sash(n=0):
+            try:  # 经典PanedWindow用sash_place(索引, x, y), 没有ttk的sashpos
+                w = pw.winfo_width()
+                if w <= 1 and n < 20:  # 尚未完成布局: 退避重试, 否则比例会算成0(落回minsize)
+                    cw.after(50, lambda: _restore_class_sash(n + 1)); return
+                # 优先[WinSize]落盘值(跨进程), 其次本次会话内存值; 都没有才用默认比例:
+                # 按用户源码截图逐像素实测(分界相对client左缘324, client宽597)取 54.3%: 600宽下 324/274
+                saved = int(self.win_size._states.get('class_main_sash') or
+                            ClassList._sash_cache.get('class_main') or 0)
+                pw.sash_place(0, saved if saved > 100 else max(180, int(w * 0.543)), 0)
+            except Exception: pass
+        cw.after(100, _restore_class_sash)
+        def _save_class_sash(_e=None):
+            try:
+                x = str(pw.sash_coord(0)[0])
+                ClassList._sash_cache['class_main'] = x
+                self.win_size._states['class_main_sash'] = x  # 随[WinSize]段落盘(主程序保存时写config)
+            except Exception: pass
+        pw.bind('<ButtonRelease-1>', _save_class_sash, add='+')
         
         # 顶部工具栏
         lf_top = ttk.Frame(lf); lf_top.pack(fill="x", padx=3, pady=4)
-        ttk.Label(lf_top, text="文件列表").pack(side="left")
+        try: _lbl_fg = ttk.Style().lookup('TLabel', 'foreground') or '#000000'
+        except Exception: _lbl_fg = '#000000'
+        lbl_files = tk.Label(lf_top, text="文件列表", bg=_pane_bg, fg=_lbl_fg, cursor="")
+        lbl_files.pack(side="left")
+        # 主窗口置顶入口: 与词条弹窗按钮同款浅灰平按钮(复用统一的置顶函数);
+        # 用Label而非Button: Button自带内边距会让文字比"文件列表"低/高, Label同font/无pady可对齐
+        main_pin = {"on": False}
+        main_pin_btn = tk.Label(lf_top, text="置顶", bg="#F0F0F0", fg="#555555", padx=4, cursor="hand2")
+        def _toggle_main_pin(_e=None):
+            """置顶: 主窗口与最近预览窗一起切(独立/停靠一致), 状态始终跟按钮一致"""
+            _float_pin_toggle(cw, main_pin, "on", main_pin_btn)
+            _apply_top_pair()
+        main_pin_btn.bind("<Button-1>", _toggle_main_pin)
+        main_pin_btn.pack(side="left", padx=(3, 0))
+        # 停靠开关: 悬停变蓝提示可点, 点击切换停靠(停靠后窗口内容/状态不变, 只是贴到预览窗右侧)
+        lbl_files.bind('<Enter>', lambda _e: lbl_files.config(fg="#0066CC", cursor="hand2"))
+        lbl_files.bind('<Leave>', lambda _e: lbl_files.config(fg=_lbl_fg, cursor=""))
+        lbl_files.bind('<Button-1>', lambda _e: _set_dock(not _dock["on"]))
+
+        def _dock_target():
+            """当前可用预览窗(最新一个存活窗)"""
+            self._preview_ctxs[:] = [c for c in self._preview_ctxs if c.get("win") is not None and c["win"].winfo_exists()]
+            return self._preview_ctxs[-1]["win"] if self._preview_ctxs else None
+
+        def _first_spine_file():
+            """spine顺序第一个html/xhtml(停靠时无预览窗则用它开预览)"""
+            try:
+                with zipfile.ZipFile(self.epub_path, 'r') as z:
+                    spine, _navs = get_opf_spine_order(z)
+                files = [f for f in spine if f.lower().endswith(('.xhtml', '.html', '.htm'))]
+                return min(files, key=lambda f: spine[f]) if files else None
+            except Exception: return None
+
+        def _hwnd(win):
+            """预览窗的Windows窗口句柄(取外框矩形用; 非Windows/失败返回None)"""
+            try:
+                fr = win.wm_frame()
+                return int(fr, 16) if str(fr).startswith('0x') else int(fr)
+            except Exception: return None
+
+        _dock_geo = {"w": 0, "h": 0, "rt": 1, "tp": 0, "bh": 0}  # 相对客户区的偏差(右侧/顶部/高度), 按预览窗尺寸缓存
+
+        def _refresh_dock_geo(w):
+            """量一次外框与客户区的差值并缓存: 拖动时每帧只做算术, 不再逐帧调DWM/winfo(那是跟手慢的主因)"""
+            try:
+                import ctypes
+                from ctypes import wintypes
+                hwnd = _hwnd(w)
+                r = wintypes.RECT()
+                got = False
+                if hwnd and hasattr(ctypes, "windll"):
+                    got = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                        hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)) == 0  # 9=DWMWA_EXTENDED_FRAME_BOUNDS 可见边界
+                if not got:
+                    ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(r))
+                _dock_geo.update(w=w.winfo_width(), h=w.winfo_height(),
+                                 rt=r.right - (w.winfo_rootx() + w.winfo_width()),
+                                 tp=r.top - w.winfo_rooty(),
+                                 bh=(r.bottom - r.top) - w.winfo_height())
+            except Exception:
+                _dock_geo.update(w=w.winfo_width(), h=w.winfo_height(), rt=1, tp=0, bh=0)
+
+        def _place_docked(_e=None):
+            """贴到预览窗右侧可见边界: 顶对齐标题栏、底对齐可见窗框(客户区对齐会上下各差一截)"""
+            w = _dock["win"]
+            if not (_dock["on"] and w is not None and w.winfo_exists()): return
+            try:
+                ww, wh = w.winfo_width(), w.winfo_height()
+                if ww <= 1 or wh <= 1: return
+                if (ww, wh) != (_dock_geo["w"], _dock_geo["h"]):  # 尺寸变了才重量一次外框偏差
+                    _refresh_dock_geo(w)
+                # 水平用客户区右缘再压1px: 完全盖住可见边框列, 拖动时少闪背景
+                x = w.winfo_rootx() + ww - 1
+                y = w.winfo_rooty() + _dock_geo["tp"]
+                h = wh + _dock_geo["bh"]  # 底边与预览窗外框对齐(多压1px会低一像素)
+                dw = max(300, _dock['w'])
+                # 不再夹回屏内: 停靠窗要跟着预览窗走, 预览窗拖出屏幕时允许一起超出(夹回去会盖住预览窗)
+                if (cw.winfo_rootx(), cw.winfo_rooty(), cw.winfo_width(), cw.winfo_height()) != (x, y, dw, h):
+                    cw.geometry(f"{dw}x{h}+{x}+{y}")
+            except Exception: pass
+
+        def _preview_maxed(w):
+            """预览窗是否已最大化/贴满屏(不再用拼屏模拟, 只用来切换主窗口形态)"""
+            try:
+                if w.state() == 'zoomed': return True
+                return w.winfo_width() >= w.winfo_screenwidth() - 8 and w.winfo_rootx() <= 8
+            except Exception: return False
+
+        def _on_preview_max(_e=None, w=None):
+            """预览窗最大化: 主窗口脱离停靠恢复独立形态; 缩回: 若之前是停靠态则自动回停靠。
+            置顶状态不动: 完全沿用内存里主窗口的置顶记忆"""
+            w = w or _dock["win"]
+            if w is None or not w.winfo_exists(): return
+            try: maxed = _preview_maxed(w)
+            except Exception: return
+            if maxed and _dock["on"]:
+                _dock["was_docked"] = True           # 记住"最大化前是停靠态"
+                _set_dock(False, keep_state=True)    # 独立形态, 但记忆仍是1
+            elif not maxed and _dock.get("was_docked") and not _dock["on"]:
+                _dock["was_docked"] = False
+                _set_dock(True)                      # 缩回后自动停靠(之前没停靠过不会进这里)
+
+        def _layer_pair(w):
+            """停靠对: 点击任一方 → 两个一起前置(都不被其他窗口覆盖); 不改置顶状态"""
+            try: w.lift()
+            except Exception: pass
+            try: cw.lift()
+            except Exception: pass
+            for x in list(getattr(self, "_toc_float_wins", [])):  # 浮窗目录保持在最上层
+                try:
+                    if x.winfo_exists(): x.lift()
+                except Exception: pass
+
+        def _apply_top_pair():
+            """置顶跟按钮走: 开=主窗+最近预览窗都置顶(独立/停靠一致); 关=都恢复普通层级"""
+            on = bool(main_pin.get("on"))
+            targets = [cw] + ([c["win"] for c in self._preview_ctxs
+                               if c.get("win") is not None and c["win"].winfo_exists()])
+            targets += [x for x in getattr(self, "_toc_float_wins", []) if x.winfo_exists()]  # 浮窗目录跟随置顶
+            for w in targets:
+                try: w.attributes('-topmost', on)
+                except Exception: pass
+            # 停靠态下cw是overrideredirect的WS_POPUP: Tk的-topmost属性对该窗口不可靠,
+            # 直接用_win_set_owner同步WS_EX_TOPMOST位(挂owner+清/置topmost) 确保置顶按钮生效
+            if _dock.get("on") and _dock.get("win") is not None:
+                _win_set_owner(cw, _dock["win"], topmost=on)
+
+        def _sync_layer(_e=None, w=None):
+            """停靠同层: 预览窗获得焦点/从最小化恢复 → 两窗一起前置(同级, 不被覆盖);
+            预览窗最小化时停靠窗跟着收起"""
+            w = w or _dock["win"]
+            if not (_dock["on"] and w is not None and w.winfo_exists()): return
+            try: st = w.state()
+            except Exception: return
+            try:
+                if st == "iconic":
+                    cw.withdraw()
+                elif st == "normal":
+                    if cw.state() != "normal": cw.deiconify()
+                    _layer_pair(w)
+            except Exception: pass
+
+        _dock_bottom = {"bar": None}
+
+        def _set_dock_bottom_bar(show):
+            """停靠态底边1px通长覆盖条: 压住列表/滚动条自身边框, 整条宽度都是1px"""
+            if show:
+                if _dock_bottom["bar"] is None:
+                    bar = tk.Frame(cw, bg="#8C8C8C", bd=0, highlightthickness=0)
+                    bar.place(x=0, rely=1.0, y=-1, relwidth=1.0, height=1)
+                    _dock_bottom["bar"] = bar
+            else:
+                if _dock_bottom["bar"] is not None:
+                    try: _dock_bottom["bar"].destroy()
+                    except Exception: pass
+                    _dock_bottom["bar"] = None
+
+        def _set_dock(on, keep_state=False):
+            """切换停靠: on=True 贴预览窗右侧(必要时用spine首个文件开预览); off=False 恢复独立窗口
+            keep_state=True: 仅解除停靠(如预览窗被关), 不改记忆的状态"""
+            on = bool(on)
+            if on == _dock["on"] and (not on or _dock["win"] is not None): return
+            _dock["on"] = on
+            if not keep_state: self.win_size._states['class_list_docked'] = '1' if on else '0'
+            if on:
+                win = _dock_target()
+                if win is None:  # 无预览窗: 按spine首个html打开
+                    first = _first_spine_file()
+                    iid = self.n_map.get(first) if first else None
+                    if iid and ftree.exists(iid):
+                        ftree.selection_set(iid); ftree.see(iid); cw.update_idletasks()
+                    try: preview_file()
+                    except Exception: pass
+                    win = _dock_target()
+                if win is None:  # 仍没有(无html): 放弃停靠
+                    _dock["on"] = False; self.win_size._states['class_list_docked'] = '0'; return
+                _dock["win"] = win
+                _dock["geom"], _dock["w"] = cw.geometry(), max(300, cw.winfo_width())
+                _tp = bool(main_pin.get("on"))
+                # overrideredirect前先同步Tk内部-topmost属性: 防止重建窗口时Tk从缓存恢复-topmost=True
+                try: cw.attributes('-topmost', _tp)
+                except Exception: pass
+                try: cw.overrideredirect(True)  # 去掉标题栏彻底贴靠
+                except Exception: pass
+                # overrideredirect后再次同步: WS_POPUP窗口Tk的-topmost不可靠 用_win_set_owner显式管理WS_EX_TOPMOST
+                try: cw.attributes('-topmost', _tp)
+                except Exception: pass
+                _win_set_owner(cw, win, topmost=_tp)  # 挂owner+同步WS_EX_TOPMOST: 彻底消除popup常驻置顶
+                cw.after(120, lambda w=win, t=_tp: _win_set_owner(cw, w, topmost=t))  # overrideredirect重建窗口后补挂(owner会丢)
+                cw.after(300, lambda w=win, t=_tp: _win_set_owner(cw, w, topmost=t))  # 三次重试 确保owner/topmost稳定
+                # 置顶状态沿用内存记忆, 停靠/脱离都不改(用户点"置顶"按钮才切)
+                # 监视预览窗最大化/还原: 只切主窗口形态, 不再做任何拼屏
+                _dock["max_ids"] = [win.bind(seq, lambda e, w=win: _on_preview_max(e, w), add='+')
+                                    for seq in ('<Configure>', '<Map>')]
+                _on_preview_max(None, win)  # 若预览窗此刻已最大化, 立即脱离停靠
+                if not _dock["on"]: return
+                # 无标题栏后加1px边框(窗底色透出): 否则贴靠时与其他窗口边界难分辨
+                # 左缘不留边框: 左边紧贴预览窗 两侧边框会叠在一起显得很粗
+                try:
+                    if "bg" not in _dock: _dock["bg"] = cw.cget("bg")
+                    cw.configure(bg="#8C8C8C")  # 边框色
+                    # 上/右1px走窗底色; 底部不留padding(否则和列表自身边框叠成2px),
+                    # 另用1px覆盖条通长压住列表/滚动条下缘, 全宽保持1px
+                    pw.pack_configure(padx=(0, 1), pady=(1, 0))
+                except Exception: pass
+                _set_dock_bottom_bar(True)
+                _dock["cid"] = win.bind('<Configure>', _place_docked, add='+')  # 即时贴合(与拖动手感一致)
+                def _close_with_preview(e=None, w=win):
+                    """停靠态下预览窗被关 → 一并关闭class主窗口; 未停靠时预览窗独立关闭(主窗口保留)"""
+                    if not (_dock["on"] and _dock["win"] is w): return
+                    _dock["win"] = None; _dock["cid"] = None  # 窗口已随预览窗销毁, 无需解绑
+                    try: on_class_list_close()
+                    except Exception: pass
+                win.bind('<Destroy>', lambda e, f=_close_with_preview: f() if e.widget is win else None, add='+')
+                # 同层显示: 预览窗获得焦点/从最小化恢复 → 停靠窗一并前置; 预览窗最小化 → 停靠窗收起
+                _dock["layer_ids"] = [win.bind(seq, lambda e, w=win: _sync_layer(e, w), add='+')
+                                      for seq in ('<Map>', '<FocusIn>', '<Unmap>')]
+                # 点停靠窗也把预览窗一起提到同层(只提层级, 不改置顶状态)
+                _dock["cw_layer_ids"] = [cw.bind(seq, lambda e, w=win: _sync_layer(e, w), add='+')
+                                         for seq in ('<FocusIn>', '<Button-1>')]
+                if main_pin.get("on"): win.attributes('-topmost', True)  # 按钮已是置顶态时同步给预览窗
+                _place_docked()
+                # 首次停靠时预览窗/自身可能还没完成布局(高度或位置取到旧值), 稍后再对一次
+                cw.after(80, _place_docked); cw.after(260, _place_docked)
+            else:
+                win, cid, g = _dock["win"], _dock["cid"], _dock["geom"]
+                _dock["win"] = None; _dock["cid"] = None
+                try: cw.overrideredirect(False)
+                except Exception: pass
+                # 不解绑预览窗上的监视回调: _place_docked/_sync_layer 内部都有 _dock["on"] 判断, 脱离后空转无害;
+                # 这里 unbind 会把最大化监视一起清掉(Tk同序列多绑定), 导致缩回后无法自动停靠
+                _dock["layer_ids"] = []; _dock["cw_layer_ids"] = []  # 回调内部有 _dock["on"] 判断, 只清记录不解绑
+                if win is not None:
+                    try: win.attributes('-topmost', bool(main_pin.get("on")))  # 预览窗置顶跟随按钮状态
+                    except Exception: pass
+                _set_dock_bottom_bar(False)
+                _tp = bool(main_pin.get("on"))
+                _win_set_owner(cw, None, topmost=_tp)  # 脱离停靠: 解除所有者关系(独立窗口回到普通z序)
+                try:  # 独立窗口恢复原样: 原底色与无内边距(列表边框不再额外叠加)
+                    cw.configure(bg=_dock.get("bg") or cw.cget("bg"))
+                    pw.pack_configure(padx=0, pady=0)
+                except Exception: pass
+                # overrideredirect(False)是延迟生效, 稍后补回可调整边框(系统标题栏+边框的观感)
+                cw.after(80, lambda t=_tp: (_win_set_style(cw, (_win_get_style(cw) or 0) | 0x00040000 | 0x00C00000),
+                                      _win_set_owner(cw, None, topmost=t)))
+                if g: cw.geometry(g)  # 恢复停靠前的独立窗口几何
+                cw.deiconify(); cw.lift()
         
         def save_changes():
             if not self.modified_files: return messagebox.showinfo("保存", "没有检测到任何更改。", parent=cw)
@@ -499,24 +920,26 @@ class ClassList:
         
         ttk.Button(lf_top, text="保存", width=5, command=save_changes).pack(side="right")
         ttk.Button(lf_top, text="词条/标色", width=8, command=self.edit_search_cfg).pack(side="right", padx=(0, 4))
-        lf_tree_frame = ttk.Frame(lf); lf_tree_frame.pack(fill="both", expand=True, padx=(3, 0), pady=2)
+        lf_tree_frame = ttk.Frame(lf); lf_tree_frame.pack(fill="both", expand=True, pady=(2, 0))  # 左/下无留白, 树与滚动条贴边
         # 添加一个隐藏列用于右对齐显示图片计数，设置 width 并禁止拉伸
         ftree = ttk.Treeview(lf_tree_frame, show="tree", selectmode="extended", columns=("img_count",))
         f_vsb = ttk.Scrollbar(lf_tree_frame, command=ftree.yview); f_vsb.pack(side="right", fill="y")
         ftree.config(yscrollcommand=f_vsb.set)
         ftree.pack(side="left", fill="both", expand=True)
         ftree.column("img_count", width=30, anchor="center", stretch=False)
-        
-        # 文件树右键菜单 选中项删除确认及内存标记
-        ftree_menu = tk.Menu(ftree, tearoff=0)
-        ftree_menu.add_command(label="打开新窗口", command=lambda: preview_file(None, force_new=True))  # 默认双击复用 右键可强制新开
-        ftree_menu.add_separator()
-        ftree_menu.add_command(label="删除文件", command=lambda: (sel := ftree.selection()) and
-                                    messagebox.askyesno("确认", f"确认删除选中的 {len(sel)} 个项目?", parent=cw) and
-                                    ([paths := [ftree.item(i, "tags")[0] for i in sel]],
-                                    _sync_opf([p for p in paths if not p.endswith('/')]), # 局部函数 同步OPF引用删除
-                                    [(self.modified_files.__setitem__(p, None), ftree.delete(i)) for i, p in zip(sel, paths)]))
-        ftree_menu.add_separator()
+
+        # 文件树右键菜单: 图片只有删除/复制(双击仍由系统关联程序打开), 其他文件保留打开/调整位置
+        _IMG_EXTS = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp')
+
+        def _delete_selected():
+            sel = ftree.selection()
+            if not sel or not messagebox.askyesno("确认", f"确认删除选中的 {len(sel)} 个项目?", parent=cw): return
+            paths = [ftree.item(i, "tags")[0] for i in sel]
+            _sync_opf([p for p in paths if not p.endswith('/')])  # 局部函数 同步OPF引用删除
+            for i, p in zip(sel, paths):
+                self.modified_files[p] = None; ftree.delete(i)
+            self._invalidate_file_order()
+
         # 右键复制: 多选时逐条换行拼接 目录条目以/结尾取Path().name为空 则原样复制
         def _copy_paths(transform, tip):
             paths = [ftree.item(i, "tags")[0] for i in ftree.selection()]
@@ -524,10 +947,96 @@ class ClassList:
             if out:
                 self.root.clipboard_clear(); self.root.clipboard_append('\r\n'.join(out))
                 logger.info(f"{tip}: 复制了 {len(out)} 项")
-        ftree_menu.add_command(label="复制文件名", command=lambda: _copy_paths(lambda p: os.path.splitext(os.path.basename(p))[0], "文件名(不含后缀)"))
-        ftree_menu.add_command(label="复制含后缀文件名", command=lambda: _copy_paths(lambda p: os.path.basename(p), "文件名"))
-        ftree_menu.add_command(label="复制完整路径", command=lambda: _copy_paths(lambda p: p, "完整路径"))
-        ftree.bind("<Button-3>", lambda e: (iid := ftree.identify_row(e.y)) and (ftree.selection_add(iid), ftree_menu.post(e.x_root, e.y_root)))
+
+        def _open_img_popup(p):
+            """用最近预览窗的图片浮窗打开该图: detached模式(独立清单/序号 不写侧栏同步状态); 默认不链接"""
+            ctxs = [c for c in self._preview_ctxs if c.get("win") is not None and c["win"].winfo_exists()
+                    and "open_img_float" in c]
+            if not ctxs:  # 没有预览窗: 按spine首个html开一个 再取ctx
+                first = _first_spine_file()
+                iid = self.n_map.get(first) if first else None
+                if iid and ftree.exists(iid):
+                    ftree.selection_set(iid); ftree.see(iid); cw.update_idletasks()
+                try: preview_file()
+                except Exception: pass
+                ctxs = [c for c in self._preview_ctxs if c.get("win") is not None and c["win"].winfo_exists()
+                        and "open_img_float" in c]
+            if not ctxs:
+                return messagebox.showwarning("图片预览", "无法打开预览窗", parent=cw)
+            try:
+                fw = ctxs[-1]["open_img_float"](p)
+                pv = ctxs[-1]["win"]
+                pv.lift()
+                if fw is not None:
+                    # 停靠窗(overrideredirect)在Windows层级里压普通窗口, 普通lift抬不上去:
+                    # 短暂置顶150ms确保弹窗在预览窗/主窗口之上, 随后恢复正常层级(不持续置顶)
+                    fw.attributes('-topmost', True); fw.lift(); fw.focus_set()
+                    cw.after(150, lambda: fw.attributes('-topmost', False) if fw.winfo_exists() else None)
+            except Exception as ex:
+                logger.exception(f"图片弹窗打开失败: {ex}")
+                messagebox.showerror("图片预览", str(ex), parent=cw)
+
+        def _ftree_menu_post(e):
+            iid = ftree.identify_row(e.y)
+            if not iid: return
+            if iid not in ftree.selection(): ftree.selection_set(iid)
+            p = (ftree.item(iid, "tags") or ("",))[0]
+            m = tk.Menu(ftree, tearoff=0)
+            if p.lower().endswith(_IMG_EXTS):
+                m.add_command(label="用图片预览弹窗打开", command=lambda: _open_img_popup(p))  # 独立弹窗 默认不链接
+            else:
+                m.add_command(label="打开新窗口", command=lambda: preview_file(None, force_new=True))  # 默认双击复用 右键可强制新开
+                m.add_separator()
+            m.add_command(label="删除文件", command=_delete_selected)
+            m.add_separator()
+            m.add_command(label="复制文件名", command=lambda: _copy_paths(lambda q: os.path.splitext(os.path.basename(q))[0], "文件名(不含后缀)"))
+            m.add_command(label="复制含后缀文件名", command=lambda: _copy_paths(lambda q: os.path.basename(q), "文件名"))
+            m.add_command(label="复制完整路径", command=lambda: _copy_paths(lambda q: q, "完整路径"))
+            if not p.lower().endswith(_IMG_EXTS):
+                m.add_separator(); m.add_command(label="调整位置", command=lambda: _reorder_ui())
+            try: m.tk_popup(e.x_root, e.y_root)
+            finally: m.grab_release()
+        ftree.bind("<Button-3>", _ftree_menu_post)
+
+        _blank_drag = {"on": False, "px": 0, "py": 0, "gx": 0, "gy": 0}
+        def _drag_preview_by_blank(e):
+            """停靠态: 按住文件树空白/工具栏空白拖动 → 拖的是预览窗(整组一起移动); 条目/按钮保持原行为"""
+            if not (_dock["on"] and _dock["win"] is not None and _dock["win"].winfo_exists()): return None
+            wgt = str(e.widget)
+            if wgt == str(ftree):  # 树上: 仅空白处(无行/非表头)
+                try:
+                    if ftree.identify_row(e.y): return None
+                    if ftree.identify_region(e.x, e.y) in ("heading", "separator"): return None
+                except Exception: return None
+            elif wgt != str(lf_top):  # 工具栏空白(e.widget=lf_top本体); 点在按钮/标签上不拦截
+                return None
+            w = _dock["win"]
+            try:
+                g = w.geometry()  # "WxH+X+Y": 记窗口外框位置(客户端坐标会差边框)
+                m = re.match(r"\d+x\d+\+(-?\d+)\+(-?\d+)", g)
+                gx, gy = (int(m.group(1)), int(m.group(2))) if m else (w.winfo_x(), w.winfo_y())
+                _blank_drag.update(on=True, px=e.x_root, py=e.y_root, gx=gx, gy=gy)
+                return "break"  # 吞掉空白处点击(不改变选中)
+            except Exception:
+                return None
+        def _drag_preview_move(e):
+            if not _blank_drag["on"]: return None
+            w = _dock["win"]
+            if w is None or not w.winfo_exists():
+                _blank_drag["on"] = False; return None
+            try:
+                w.geometry(f"+{_blank_drag['gx'] + e.x_root - _blank_drag['px']}"
+                           f"+{_blank_drag['gy'] + e.y_root - _blank_drag['py']}")
+            except Exception: pass
+            return "break"
+        def _drag_preview_end(_e):
+            if not _blank_drag["on"]: return None
+            _blank_drag["on"] = False
+            return "break"
+        for _w in (ftree, lf_top):
+            _w.bind("<Button-1>", _drag_preview_by_blank, add="+")
+            _w.bind("<B1-Motion>", _drag_preview_move, add="+")
+            _w.bind("<ButtonRelease-1>", _drag_preview_end, add="+")
 
         # 拖入导入的文件注册进OPF: html追加manifest+spine(阅读顺序末尾) 其他媒体仅manifest(无匹配类型跳过) 覆盖场景(href已存在)跳过
         def _opf_register_files(new_paths):
@@ -611,6 +1120,7 @@ class ClassList:
                     tp = ch.index(tgt_iid)
                     if cur_iid in ch and ch.index(cur_iid) < tp: tp -= 1  # cur先移除 目标位置前移
                     ftree.move(cur_iid, parent, tp + (0 if pos == 'above' else 1))
+                    self._invalidate_file_order()  # 阅读序变了: 文件全序缓存作废
                 logger.info(f"spine调整: {p} → {pos} {tgt}")
             except Exception as ex:
                 logger.exception(f"调整位置失败: {ex}")
@@ -659,9 +1169,6 @@ class ClassList:
             dy = min(max(0, cw.winfo_rooty() + 150), max(0, sh - dh - 30))
             dlg.geometry(f"+{dx}+{dy}")
 
-        ftree_menu.add_separator()
-        ftree_menu.add_command(label="调整位置", command=lambda: _reorder_ui())
-
         if DND_FILES:
             # 拖入处理函数：识别目标目录、集成覆盖确认与动态统计
             def drop_handler(event):
@@ -684,6 +1191,7 @@ class ClassList:
                         (ftree.insert(piid, "end", text=dst, tags=(dst,)), [a := a + 1]) if not ex else [c := c + 1]
                         if not ex: new_files.append(dst)
                     _opf_register_files(new_files)  # 新文件注册OPF manifest+spine(覆盖/跳过不注册)
+                    if a: self._invalidate_file_order()  # 新增了树节点: 文件全序缓存作废
                     res = [f"- {k}: {v}个" for k, v in zip(["新增", "覆盖", "跳过"], [a, c, s]) if v]
                     logger.info(f"拖入导入完成 | 目标目录: '{tdir}' | 结果: 新增{a} 覆盖{c} 跳过{s}")
                     messagebox.showinfo("导入结果", "完成：\n" + "\n".join(res), parent=cw)
@@ -745,7 +1253,7 @@ class ClassList:
         self._bind_sep_combo(fb, cw, self._style_boxes)  # 筛选由textvariable的trace自动触发do_filter
         self._bind_edit_menu(fb)  # 右键编辑菜单(剪切/复制/黏贴/删除/全选)
         self._bind_multiline_paste(fb)  # 跨行粘贴自动转义\n
-        tf = ttk.Frame(rf); tf.pack(fill="both", expand=True, padx=(0, 3), pady=2)
+        tf = ttk.Frame(rf); tf.pack(fill="both", expand=True, pady=(2, 0))  # 右侧无留白: 滚动条贴齐窗口边缘
         tree = ttk.Treeview(tf, columns=("count",), show="tree headings", selectmode="extended")
 
         # 排序逻辑函数
@@ -830,7 +1338,20 @@ class ClassList:
                          "img_active": False, "img_deleted": False, "img_deleted_seq": ""}  # deleted_seq=删除前序号/分辨率快照
 
                 # 性能优化: 兼容 py3.8，将绝对字符索引秒转为 Tkinter 的 "line.col" 格式，实现 O(1) 直接内存定位，彻底消灭 B-Tree 遍历卡顿
-                def to_tk_idx(pos, text): return "%d.%d" % (text.count('\n', 0, pos) + 1, pos - text.rfind('\n', 0, pos) - 1)
+                # 大文本缓存行首表+二分: 同一content上批量转换(如黄底渲染几千个匹配)从 O(M×N) 降到 O(N+M·logN)
+                _line_cache = {"text": None, "starts": None}
+                def _line_starts(text):
+                    """行首偏移表(按文本对象缓存, to_tk_idx/_tk_to_off共用)"""
+                    if _line_cache["text"] is not text:
+                        _line_cache["text"] = text
+                        _line_cache["starts"] = [0] + [m.end() for m in re.finditer('\n', text)]
+                    return _line_cache["starts"]
+                def to_tk_idx(pos, text):
+                    if len(text) < 20000:  # 小文本count/rfind在C层极快, 建表反而更慢
+                        return "%d.%d" % (text.count('\n', 0, pos) + 1, pos - text.rfind('\n', 0, pos) - 1)
+                    starts = _line_starts(text)
+                    ln = bisect.bisect_right(starts, pos)
+                    return "%d.%d" % (ln, pos - starts[ln - 1])
 
                 # 定义跳过图片的获取逻辑 (用于左右键切换)
                 def get_next_text(rev):
@@ -863,7 +1384,9 @@ class ClassList:
                 self._bind_sep_combo(se, win, self._search_boxes, on_select=lambda: do_find(reset=True), on_clear=lambda: do_find(reset=True))
                 self._bind_edit_menu(se)  # 右键编辑菜单(剪切/复制/黏贴/删除/全选)
                 self._bind_multiline_paste(se, on_change=lambda: do_find(reset=True))  # 跨行粘贴自动转义\n 并立即搜索
-                
+
+                self._bind_history_delete(se)  # 原生下拉: 悬停历史项按Del/右键删除, 固定词条不可删
+
                 # 全局搜索复选框(状态随[ClassListState]局部记忆)
                 global_search_var = tk.BooleanVar(value=bool(self._persist_search_state.get('global_match')))
                 global_search_var.trace_add("write", lambda *a: self._persist_search_state.__setitem__('global_match', global_search_var.get()))
@@ -919,11 +1442,14 @@ class ClassList:
                 txt.tag_config("tagpair", background="#379BEA", foreground="#000000")   # 配对的闭合标签(与tagsel同色)
                 txt.tag_config("imgsel", background="#FFF2A8", foreground="#000000", underline=1)  # 当前img src: 只标黄下划线部分
                 txt.tag_config("imgsrc", underline=1)  # 全部img/image src: 常驻下划线(不额外标灰/标色)
-                # 层级(自下而上): tagsel/tagpair(点选蓝) < m/cur(匹配黄/橙) < 标色tag < imgsrc < imgsel < sel
-                # imghl无样式仅作img点选语义; imgsel必须盖过搜索匹配与自定义标色(如[-BG#B7B9FF]<img.*?>)
+                txt.tag_config("curimg", background="#FFC864", foreground="#000000", underline=1)  # 搜索当前标∩图片src: 橙黄混色 两者都可辨
+                # 层级(自下而上): tagsel/tagpair(点选蓝) < m/cur(匹配黄/橙) < 标色tag < imgsrc < imgsel < curimg < sel
+                # imghl无样式仅作img点选语义; imgsel盖过搜索匹配与自定义BG色(如[-BG#B7B9FF]<img.*?>)；
+                # 但重叠处用curimg混色盖在imgsel上, 否则gaiji这类落在img src里的匹配被imgsel浅黄吞掉看不见
                 def _raise_img_tags():
                     txt.tag_raise("imgsrc")
                     txt.tag_raise("imgsel")  # 当前src浅黄底 覆盖搜索黄/橙与自定义BG色
+                    txt.tag_raise("curimg")  # 搜索当前标与imgsel重叠: 混色最上
                     txt.tag_raise("sel")     # 手动选中仍最上
                 txt.tag_lower("tagsel", "m"); txt.tag_lower("tagpair", "m")
                 _raise_img_tags()
@@ -935,12 +1461,10 @@ class ClassList:
                               'path','rect','circle','ellipse','line','polyline','polygon','stop','use','image','param','colgroup'}
 
                 def _tk_to_off(tk_idx, content):
-                    """tk 'line.col' → 绝对字符偏移(按当前正文重建行首表 仅点击时调用 O(n))"""
+                    """tk 'line.col' → 绝对字符偏移(行首表直接取值; 原逐字符Python循环在大文件上单次点击几十ms)"""
                     line, col = tk_idx.split("."); line, col = int(line), int(col)
-                    starts = [0]
-                    for i, ch in enumerate(content):
-                        if ch == '\n': starts.append(i + 1)
-                    return (starts[line - 1] + col) if line - 1 < len(starts) else len(content)
+                    starts = _line_starts(content)
+                    return (starts[line - 1] + col) if 0 < line <= len(starts) else len(content)
 
                 def _tag_at(content, off):
                     """定位 content[off] 处 HTML 标签; 返回 (tag_start, tag_end, name, is_closing) 或 None"""
@@ -989,6 +1513,7 @@ class ClassList:
                 def _clear_tagsel():
                     txt.tag_remove("tagsel", "1.0", "end"); txt.tag_remove("tagpair", "1.0", "end")
                     txt.tag_remove("imghl", "1.0", "end"); txt.tag_remove("imgsel", "1.0", "end")
+                    txt.tag_remove("curimg", "1.0", "end")  # 混色依赖imgsel: imgsel清掉时一并清
                     state["tagsel"] = None
                     if state.get("refresh_popup"): state["refresh_popup"]()
 
@@ -1403,11 +1928,7 @@ class ClassList:
                     pin_holder = tk.Frame(rb, bg=POPUP_BG, height=pin_h)
                     pin_holder.pack(side="right", padx=(0, 0)); pin_holder.pack_propagate(False)
                     def _toggle_pin(_e=None):
-                        on = state["tag_pinned"] = not state["tag_pinned"]
-                        bg, fg = ("#0078D4", "white") if on else (POPUP_BG, "#555555")
-                        pin.config(bg=bg, fg=fg)
-                        try: popup.attributes("-topmost", bool(on))  # 固定态与目录调整浮窗一致: 置顶不遮
-                        except tk.TclError: pass
+                        _float_pin_toggle(popup, state, "tag_pinned", pin)  # 与目录调整浮窗/图片浮窗共用置顶实现
                     pin = tk.Label(pin_holder, text=BTN_TEXT["pin"], bg=POPUP_BG, fg="#555555",
                         padx=3, pady=0, anchor="center", justify="center", takefocus=0)
                     pin.bind("<Button-1>", _toggle_pin)
@@ -1510,12 +2031,11 @@ class ClassList:
                         try:
                             panel_ok = (toc.get("mode") == "docked" and imgv.get("pcanvas") is not None
                                         and imgv["pcanvas"].winfo_exists() and imgv["pcanvas"].winfo_ismapped())
-                            flt = imgv.get("float")
-                            flt_ok = flt is not None and flt.winfo_exists()
+                            flt_ok = bool(_floats())
                         except Exception:
                             panel_ok = flt_ok = False
                         if (panel_ok or flt_ok) and (info := _current_img_info()):
-                            _popup_image_popup(info)  # 仅就地刷新可见面板/已打开浮窗预览
+                            _popup_image_popup(info, auto=True)  # 仅就地刷新可见面板/已打开浮窗预览
                 # 键入: 清除标签选中(防高亮随编辑漂移) 并按改动刷新●标记; 修饰键不清(否则按Ctrl+C时前置Ctrl已丢选中)
                 _MOD_KEYS = {'Control_L', 'Control_R', 'Shift_L', 'Shift_R', 'Alt_L', 'Alt_R', 'Win_L', 'Win_R', 'Caps_Lock', 'Num_Lock'}
                 def _on_text_key(e):
@@ -1537,10 +2057,10 @@ class ClassList:
                     if tp is not None and state.get("tag_pinned"):
                         try: tp.lift()
                         except tk.TclError: pass
-                    ip = state.get("img_popup")
-                    if ip is not None and state.get("img_pinned"):
-                        try: ip.lift()
-                        except tk.TclError: pass
+                    for c in _floats():
+                        if c.get("pinned"):
+                            try: c["win"].lift()
+                            except tk.TclError: pass
                     try: op = toc.get("order_popup")
                     except Exception: op = None
                     if op is not None and op.winfo_exists():
@@ -1550,16 +2070,21 @@ class ClassList:
                 win.bind("<Button-1>", _lift_popup, add="+")
 
                 # ===== 图片浮窗: img/image标签src下划线选中→弹出图片浏览窗 =====
-                # 尺寸点击循环 720高适配→50%→100%→720高; 超窗按住拖动平移(Canvas scan); 按钮区: 删除引用/←/→/固定
+                # 空格/双击画布切换 适配窗口⇄100%(模式仅内存记忆 不写配置); 100%始终居中显示 超窗时按住拖动平移(Canvas scan); 按钮区: 删除引用/←/→/固定
                 IMG_POP_BG, IMG_SEP = "#F0F0F0", "#909090"  # 沿用代码浮窗配色(浅灰底/1px分隔)
 
+                _img_entries_cache = {"text": None, "ents": ()}
                 def _img_entries(content):
-                    """文本内全部图片引用 按出现序: [(tag_s, tag_e, src, src_s, src_e)]"""
+                    """文本内全部图片引用 按出现序: [(tag_s, tag_e, src, src_s, src_e)]
+                    按content对象缓存(切文件/搜索导航会重复调用多次; 返回列表调用方只读勿修改)"""
+                    if _img_entries_cache["text"] is content: return _img_entries_cache["ents"]
                     out = []
                     for tm in re.finditer(r'<(?:img|image)\b[^>]*>', content, re.I):
                         sm = re.search(r'(?:\bsrc|xlink:href)\s*=\s*["\']([^"\']+)["\']', tm.group(0), re.I)
                         if sm:
                             out.append((tm.start(), tm.end(), sm.group(1), tm.start() + sm.start(1), tm.start() + sm.end(1)))
+                    _img_entries_cache["text"] = content
+                    _img_entries_cache["ents"] = out
                     return out
 
                 def _resolve_img_zip(src, base=None):
@@ -1584,9 +2109,24 @@ class ClassList:
                     for t in _img_entries(content):  # (tag_s, tag_e, src, src_s, src_e)
                         txt.tag_add("imgsrc", to_tk_idx(t[3], content), to_tk_idx(t[4], content))
 
+                def _clear_cur():
+                    """清搜索橙标及其与图片src的混色标(只清这两tag 不全文大范围tag_remove)"""
+                    txt.tag_remove("curimg", "1.0", "end"); txt.tag_remove("cur", "1.0", "end")
+
+                def _sync_curimg_overlap():
+                    """搜索当前匹配落在当前图片src内时叠橙黄混色(curimg高于imgsel), 否则imgsel浅黄会把cur整段吞掉"""
+                    _ci = txt.tag_ranges("curimg")  # 仅清已有区间: 全文tag_remove在大文本上每次导航都要扫一遍
+                    if _ci: txt.tag_remove("curimg", _ci[0], _ci[-1])
+                    cr, ir = txt.tag_ranges("cur"), txt.tag_ranges("imgsel")
+                    if not (cr and ir): return
+                    def key(s): return tuple(map(int, txt.index(s).split('.')))
+                    lo, hi = max(key(cr[0]), key(ir[0])), min(key(cr[1]), key(ir[1]))
+                    if lo < hi: txt.tag_add("curimg", f"{lo[0]}.{lo[1]}", f"{hi[0]}.{hi[1]}")
+
                 def _mark_imgsel():
                     """当前选中img/image标签src蓝底高亮(imgsel) 常驻下划线由imgsrc负责 无img选中则清除"""
                     txt.tag_remove("imgsel", "1.0", "end")
+                    _sync_curimg_overlap()
                     s = state.get("tagsel")
                     if not s or s[4] not in ("img", "image"): return
                     content = txt.get("1.0", "end-1c")
@@ -1595,6 +2135,7 @@ class ClassList:
                     m = re.search(r'(?:\bsrc|xlink:href)\s*=\s*["\']([^"\']+)["\']', seg, re.I)
                     if m:
                         txt.tag_add("imgsel", to_tk_idx(s[0] + m.start(1), content), to_tk_idx(s[0] + m.end(1), content))
+                        _sync_curimg_overlap()  # imgsel变化后重算与搜索当前标的混色
 
                 def _img_extract_dir():
                     return self._epub_img_dir()  # 文件树打开图片共用同一解压目录
@@ -1739,11 +2280,6 @@ class ClassList:
                     while len(photos) > 32: photos.popitem(last=False)  # 每张图占面板box/浮窗box/full共3条 32≈10张来回不重建
                     return ph
 
-                def _schedule_warmup():
-                    """收集预热队列; 不预热"0"全尺寸(单张解码~0.5s×全部图长期占满CPU挤占fitwin规格预热)
-                    实际显示规格(面板/浮窗盒式)由_warm_box_spec在首次绘制时按需触发预热 100%按需解码"""
-                    imgv["warm_order"] = _warm_order_from_tree()  # 供_warm_box_spec按实际显示规格动态预热
-
                 def _warm_order_from_tree():
                     """文件树全序(预热队列) 旋转至当前文件起始: 最近的图最先预热"""
                     order = []
@@ -1787,17 +2323,44 @@ class ClassList:
                     threading.Thread(target=_run, daemon=True).start()
 
                 # ===== 图片浏览: 停靠宿主=侧边栏图片面板(目录下方预埋 按窗格自动缩放) / 浮窗(弹出或侧边栏收起时) =====
-                # 浮窗点击循环两模式: 适配窗口(等比缩放适应浮窗大小)⇄100%(原尺寸 可拖动平移)
-                imgv = {"panel": None, "pcanvas": None, "plabel": None, "float": None, "fcv": None,
-                        "mode": "fitwin", "photo": None, "btns": None,
-                        "warm_specs": self._warm_specs_shared, "warm_order": [], "sp": None, "tf": None, "bf": None,
+                # 浮窗空格/双击循环两模式: 适配窗口(等比缩放适应浮窗大小)⇄100%(原尺寸 居中显示 可拖动平移)
+                imgv = {"pcanvas": None, "plabel": None,
+                        "warm_specs": self._warm_specs_shared, "bf": None,
                         "img_dims": self._img_dims_shared, "seq_lbls": [],
                         "chapter_only": bool(self._persist_search_state.get('chapter_only', False)),
-                        "chapter_file": None, "scope_btns": [],
+                        "scope_btns": [],
+                        "floats": [],  # 多开: 每个独立图片预览浮窗一个上下文dict(win/cv/mode/link/fchapter_only/flist/fidx/finfo/pinned/link_btn/pin_btn)
                         "warm_pool": ThreadPoolExecutor(max_workers=max(2, min(8, (os.cpu_count() or 4) - 1)))}  # 预热线程池(按核数自适应 尽量缩短预热窗口)
 
-                def _img_cycle(_e=None):
-                    imgv["mode"] = {"fitwin": "full", "full": "fitwin"}[imgv["mode"]]
+                def _floats():
+                    """存活的图片预览浮窗上下文列表(顺带清理已销毁的)"""
+                    out = []
+                    for c in imgv.get("floats", []):
+                        try:
+                            w = c.get("win")
+                            if w is not None and w.winfo_exists(): out.append(c)
+                        except tk.TclError: pass
+                    imgv["floats"][:] = out
+                    return out
+
+                def _link_float():
+                    """当前唯一的链接态浮窗(全局最多1个 链接互斥); 无则None"""
+                    for c in _floats():
+                        if c.get("link"): return c
+                    return None
+
+                def _set_link_btn(ctx, on):
+                    """同步链接按钮配色(链接=蓝底白字 独立=灰底)"""
+                    b = ctx.get("link_btn")
+                    if b is None: return
+                    try:
+                        bg, fg = ("#0078D4", "white") if on else (IMG_POP_BG, "#555555")
+                        b.config(bg=bg, fg=fg); b._base_bg, b._base_fg = bg, fg
+                    except Exception: pass
+
+                def _img_cycle(ctx):
+                    ctx["mode"] = {"fitwin": "full", "full": "fitwin"}[ctx.get("mode", "fitwin")]
+                    self._img_mode_mem = ctx["mode"]  # 记忆最后选择的显示模式(仅内存) 新开浮窗沿用
                     _img_repaint()
 
                 def _img_cover():
@@ -1830,6 +2393,9 @@ class ClassList:
                     if czp: state["img_info"] = (posixpath.basename(czp), czp, -1)
 
                 def _file_order():
+                    """文件树全序(缓存: 一次性递归取值很贵——每节点2次Tcl调用; 树增删/移动处调_invalidate_file_order作废)"""
+                    order = getattr(self, '_file_order_cache', None)
+                    if order is not None: return order
                     order = []
                     def _walk(item):
                         for c in ftree.get_children(item):
@@ -1837,40 +2403,48 @@ class ClassList:
                             if not pth.endswith('/'): order.append(pth)
                             _walk(c)
                     _walk("")
+                    self._file_order_cache = order
+                    self._file_rank_cache = {p: i for i, p in enumerate(order)}
                     return order
 
-                def _chapter_index():
-                    """当前html归属的目录条目下标: 精确匹配取最后 无条目按ftree全序往前归最近(同目录选中逻辑)"""
-                    cf = state.get("current_file")
-                    if not cf or not toc.get("entries"): return -1
+                def _file_rank():
+                    """{文件路径: 全序下标} 与_file_order同步构建, 供章内范围/目录跟随 O(1) 比较"""
+                    _file_order()
+                    return self._file_rank_cache
+
+                def _chapter_index(cf=None):
+                    """指定html归属的目录条目下标: 精确匹配取最后 无条目按ftree全序往前归最近(同目录选中逻辑)
+                    cf=None时用面板当前文件; 传html路径则按该文件定位(浮窗章内按当前图所在html定章)"""
+                    cf = cf or state.get("current_file")
+                    if not cf: return -1
+                    # 章内范围依赖目录: 侧边栏折叠/浮窗未打开时条目还没提取 按需解析一次(失败记标记避免每次切文件都重读zip)
+                    if not toc.get("entries") and not toc.get("toc_none") and not _load_toc(): toc["toc_none"] = True
+                    if not toc.get("entries"): return -1
                     files = [en['href'].split('#')[0] for en in toc["entries"]]
                     if cf in files:
                         return max(i for i, f in enumerate(files) if f == cf)
-                    order = _file_order()
-                    rank = order.index(cf) if cf in order else -1
-                    cands = [i for i, f in enumerate(files) if f in order and order.index(f) <= rank]
-                    return max(cands, key=lambda i: order.index(files[i])) if cands else -1
+                    rank = _file_rank()
+                    r = rank.get(cf, -1)
+                    cands = [i for i, f in enumerate(files) if rank.get(f, -1) <= r and f in rank]
+                    return max(cands, key=lambda i: rank[files[i]]) if cands else -1
 
-                def _chapter_file():
-                    """当前章节html(章内模式仅用于定位归属)"""
-                    idx = _chapter_index()
-                    return toc["entries"][idx]['href'].split('#')[0] if idx >= 0 else state.get("current_file")
-
-                def _chapter_files():
-                    """当前章节覆盖的html区间: 从归属目录条目文件起 到下一目录条目文件前(解决2.epub表纸~目次间无条目html的图片遗漏)"""
-                    idx = _chapter_index()
-                    if idx < 0: return [state.get("current_file")] if state.get("current_file") else []
+                def _chapter_files(cf=None):
+                    """指定html所在章节覆盖的html区间: 从归属目录条目文件起 到下一目录条目文件前
+                    cf=None时用面板当前文件; 传html路径则按该文件定章(浮窗章内按当前图所在html)"""
+                    idx = _chapter_index(cf)
+                    if idx < 0: return [cf or state.get("current_file")] if (cf or state.get("current_file")) else []
                     entries = toc["entries"]
                     cur = entries[idx]['href'].split('#')[0]
                     nxt = entries[idx + 1]['href'].split('#')[0] if idx + 1 < len(entries) else None
-                    order = _file_order()
-                    if cur not in order or (nxt and nxt not in order): return [cur]
-                    a, b = order.index(cur), (order.index(nxt) if nxt and nxt in order else len(order))
+                    order = _file_order(); rank = _file_rank()
+                    if cur not in rank or (nxt and nxt not in rank): return [cur]
+                    a, b = rank[cur], (rank[nxt] if nxt and nxt in rank else len(order))
                     return [f for f in order[a:b] if not f.lower().endswith(exts)]
 
-                def _chapter_ents():
-                    """当前章节内全部图片引用(按html阅读序) [(tag_s,tag_e,src,src_s,src_e,所在html)]"""
-                    files = _chapter_files()
+                def _chapter_ents(cf=None):
+                    """指定html所在章节内全部图片引用(按html阅读序) [(tag_s,tag_e,src,src_s,src_e,所在html)]
+                    cf=None时用面板当前文件; 传html路径则按该文件定章(浮窗章内按当前图所在html)"""
+                    files = _chapter_files(cf)
                     if not files: return []
                     out = []
                     try:
@@ -1982,78 +2556,115 @@ class ClassList:
                         seq = next((i for i, e in enumerate(imgs) if e[0] == zp), None)
                     return (seq + 1, len(imgs)) if seq is not None else None
 
-                def _img_repaint():
-                    """当前img_info同步绘制到面板与浮窗两Canvas(内容实时同步): 适配模式按盒式等比缩放到边框(不放大)居中
-                    100%模式超出显示范围时经scrollregion约束拖动平移(图片边界拖不出) 未超出则居中不可拖"""
-                    info = state.get("img_info")
-                    ph_f = None
-                    for cv in (imgv.get("fcv"), imgv.get("pcanvas")):
-                        if cv is None or not cv.winfo_exists(): continue
-                        cw, ch = cv.winfo_width(), cv.winfo_height()
-                        min_side = 60 if cv is imgv.get("fcv") else 20  # 面板窗格本就矮(请求60) 阈值低; 浮窗须布局完成才画
-                        if cw < min_side or ch < min_side: continue  # 宿主未布局完成(1x1): 跳过避免先画极小图 等Configure后按真实尺寸重绘
-                        cv.delete("all")
-                        if not info or state.get("img_deleted"):
-                            cv.config(scrollregion=(0, 0, cw, ch))
-                            if state.get("img_deleted"):
-                                msg = "图片已删除"
-                            elif imgv.get("chapter_only"):
-                                msg = "章节内无图"
-                            else:
-                                msg = "点正文图片引用预览"
-                            cv.create_text(cw // 2, ch // 2, text=msg, fill="#999999")
-                            continue
-                        if cv is imgv.get("fcv") and imgv["mode"] == "full":
-                            spec = "0"
-                            ph = ph_f = _img_photo(info[1], "full")
-                        else:  # 面板恒适配窗格 浮窗适配模式按浮窗尺寸盒式适配(等比到边框 不放大)
-                            spec = f"p{max(48, cw - 8)}x{max(48, ch - 8)}"
-                            ph = _img_photo(info[1], spec)
-                            if ph is not None: _warm_box_spec(spec)  # 后台预解码全部图片该规格 后续切图零等待
-                            if cv is imgv.get("fcv"): ph_f = ph
-                        if ph is None:
-                            cv.config(scrollregion=(0, 0, cw, ch))
-                            if not _ppm_pending(info[1], _ppm_spec(spec)):  # 后台解码中保持空画布 不闪"失败"也不画小图
-                                cv.create_text(cw // 2, ch // 2, text="图片解码失败", fill="#999999")
+                def _paint_canvas(cv, info_c, is_float, ctx=None):
+                    """把info_c画到cv: 适配模式按盒式等比缩放到边框(不放大)居中; 100%模式图片始终在画布内居中
+                    (超出画布时视点落在图片中心 可向四周拖动平移)
+                    is_float: 浮窗(取ctx的mode/章内态语义不同); 面板恒适配窗格
+                    返回绘制的PhotoImage(供浮窗标题显示分辨率)或None"""
+                    cw, ch = cv.winfo_width(), cv.winfo_height()
+                    min_side = 60 if is_float else 20  # 面板窗格本就矮(请求60) 阈值低; 浮窗须布局完成才画
+                    if cw < min_side or ch < min_side: return None  # 宿主未布局完成(1x1): 跳过避免先画极小图 等Configure后按真实尺寸重绘
+                    cv.delete("all")
+                    if not info_c or (state.get("img_deleted") and not is_float):
+                        cv.config(scrollregion=(0, 0, cw, ch))
+                        if state.get("img_deleted") and not is_float:
+                            msg = "图片已删除"
+                        elif (ctx.get("fchapter_only") if is_float else imgv.get("chapter_only")):
+                            msg = "章节内无图"
                         else:
-                            imgv["photo"] = ph
-                            iw, ih = ph.width(), ph.height()
-                            if iw <= cw and ih <= ch:  # 未超出: 居中平移被scrollregion锁死(拖不出边界)
-                                ox, oy = (cw - iw) // 2, (ch - ih) // 2
-                                cv.config(scrollregion=(0, 0, cw, ch))
-                            else:  # 超出: 平移范围=图片边界
-                                ox, oy = 0, 0
-                                cv.config(scrollregion=(0, 0, iw, ih))
-                            cv.create_image(ox, oy, image=ph, anchor="nw")
-                            sig = (info[1], imgv["mode"], iw, ih, cw, ch)  # 同图同模式同尺寸(如纯移动窗体)保留平移视图 不重置回左上
-                            reset = getattr(cv, "_lastsig", None) != sig
-                            cv._lastsig = sig
-                            if reset: cv.xview_moveto(0); cv.yview_moveto(0)
-                    tag = '适配窗口' if imgv["mode"] == "fitwin" else '100%'
-                    if imgv.get("float") is not None and imgv["float"].winfo_exists() and info:
-                        try: imgv["float"].title(f"{info[0]}  [{tag}]" + (f"  {ph_f.width()}x{ph_f.height()}" if ph_f else ""))
-                        except Exception: pass
+                            msg = "点正文图片引用预览"
+                        cv.create_text(cw // 2, ch // 2, text=msg, fill="#999999")
+                        return None
+                    mode = (ctx.get("mode", "fitwin") if is_float else "fitwin")
+                    if is_float and mode == "full":
+                        spec = "0"
+                        ph = _img_photo(info_c[1], "full")
+                    else:  # 面板恒适配窗格 浮窗适配模式按浮窗尺寸盒式适配(等比到边框 不放大)
+                        spec = f"p{cw}x{ch}"  # 盒=画布全域: 受限边正好贴画布边缘(不再预留内边距)
+                        ph = _img_photo(info_c[1], spec)
+                        if ph is not None: _warm_box_spec(spec)  # 后台预解码全部图片该规格 后续切图零等待
+                    if ph is None:
+                        cv.config(scrollregion=(0, 0, cw, ch))
+                        if not _ppm_pending(info_c[1], _ppm_spec(spec)):  # 后台解码中保持空画布 不闪"失败"也不画小图
+                            cv.create_text(cw // 2, ch // 2, text="图片解码失败", fill="#999999")
+                        return None
+                    cv._photo = ph  # 画布持有引用(防LRU淘汰后显示空白)
+                    iw, ih = ph.width(), ph.height()
+                    over_x, over_y = iw > cw, ih > ch
+                    ox, oy = (cw - iw) // 2, (ch - ih) // 2  # 图片在画布内居中(100%超窗时也居中摆放 可向四周拖动平移)
+                    sx1, sx2 = (ox, ox + iw) if over_x else (0, cw)  # 超窗轴平移范围=图片全域; 另一轴锁死画布拖不出边界
+                    sy1, sy2 = (oy, oy + ih) if over_y else (0, ch)
+                    cv.config(scrollregion=(sx1, sy1, sx2, sy2))
+                    cv.create_image(ox, oy, image=ph, anchor="nw")
+                    sig = (info_c[1], mode, iw, ih, cw, ch)  # 同图同模式同尺寸(如纯移动窗体)保留平移视图 不重置
+                    reset = getattr(cv, "_lastsig", None) != sig
+                    prev = (cv.xview()[0], cv.yview()[0]) if getattr(cv, "_lastimg", None) == info_c[1] else (0.0, 0.0)
+                    cv._lastsig = sig; cv._lastimg = info_c[1]
+                    if reset:  # 重绘(切图/切模式/改尺寸): 超窗轴回到居中视点(图片中心对画布中心) 不跳左上
+                        cv.xview_moveto(max(0.0, min(1.0, -sx1 / (sx2 - sx1))) if over_x else 0.0)
+                        cv.yview_moveto(max(0.0, min(1.0, -sy1 / (sy2 - sy1))) if over_y else 0.0)
+                    else:  # 同图同模式同尺寸: 保留当前平移视图
+                        cv.xview_moveto(max(0.0, min(1.0, prev[0])))
+                        cv.yview_moveto(max(0.0, min(1.0, prev[1])))
+                    return ph
+
+                def _img_repaint():
+                    """面板画state.img_info; 每个浮窗画各自finfo(互不影响): 适配模式按盒式等比缩放到边框(不放大)居中
+                    100%模式图片在画布内居中 超出时经scrollregion约束向四周拖动平移(拖不出图片边界)
+                    链接态浮窗的finfo由导航/面板切图同步(_popup_image_popup/_img_nav_detached) 浮窗跟随面板"""
+                    info = state.get("img_info")
+                    pcanvas = imgv.get("pcanvas")
+                    if pcanvas is not None and pcanvas.winfo_exists():
+                        _paint_canvas(pcanvas, info, False)
+                    for ctx in _floats():
+                        cv = ctx.get("cv")
+                        if cv is None or not cv.winfo_exists(): continue
+                        ph = _paint_canvas(cv, ctx.get("finfo"), True, ctx)
+                        tinfo = ctx.get("finfo")
+                        if tinfo:
+                            tag = '适配窗口' if ctx.get("mode", "fitwin") == "fitwin" else '100%'
+                            try: ctx["win"].title(f"{tinfo[0]}  [{tag}]" + (f"  {ph.width()}x{ph.height()}" if ph else ""))
+                            except Exception: pass
                     lbl = imgv.get("plabel")
                     if lbl is not None and lbl.winfo_exists():
                         lbl.config(text=info[0] if info else "未选中图片")  # 面板只显示src(适配/100%字样仅浮窗标题)
                     # 按钮行右端标签: 原始分辨率(imgd stderr) + spine序号/总数
-                    seq_txt = ""
-                    if state.get("img_deleted") and state.get("img_deleted_seq"):
-                        seq_txt = state["img_deleted_seq"]  # 删除后保留原分辨率/序号 直到切换下一张
-                    elif info:
+                    # 面板用state.img_info(同步状态); 浮窗用各自finfo(独立清单)
+                    def _panel_seq():
+                        if state.get("img_deleted") and state.get("img_deleted_seq"):
+                            return state["img_deleted_seq"]  # 删除后保留原分辨率/序号 直到切换下一张
+                        if not info: return ""
                         parts = []
                         if (dims := imgv.get("img_dims", {}).get(info[1])): parts.append(f"{dims[0]}x{dims[1]}")
                         if imgv.get("chapter_only"):  # 章内模式: 当前章内顺序/章内图片总数
                             cents = _chapter_ents()
-                            cur_file = state.get("img_info_file")
-                            idx = next((i + 1 for i, t in enumerate(cents) if t[2] == info[0] and
-                                        (len(t) > 5 and t[5] == cur_file or abs(t[0] - info[2]) < 8)), None)
+                            cur_file, cf = state.get("img_info_file"), state.get("current_file")
+                            # 同文件按偏移优先(重名gaiji外字各占一张, 只按src会一直显示第一张的序号)
+                            idx = None
+                            if info[2] >= 0 and cur_file in (None, cf):
+                                idx = next((i + 1 for i, t in enumerate(cents)
+                                            if len(t) > 5 and t[5] == cf and abs(t[0] - info[2]) < 8), None)
+                            if idx is None:
+                                idx = next((i + 1 for i, t in enumerate(cents) if t[2] == info[0] and
+                                            (not cur_file or (len(t) > 5 and t[5] == cur_file))), None)
                             if idx: parts.append(f"{idx}/{len(cents)}")
                         elif (seq := _img_seq(info)): parts.append(f"{seq[0]}/{seq[1]}")
-                        seq_txt = "  ".join(parts)
+                        return "  ".join(parts)
+                    def _float_seq(ctx):
+                        if not (tinfo := ctx.get("finfo")): return ""
+                        parts = []
+                        if (dims := imgv.get("img_dims", {}).get(tinfo[1])): parts.append(f"{dims[0]}x{dims[1]}")
+                        fi = ctx.get("fidx", -1)
+                        parts.append(f"{fi + 1}/{len(ctx.get('flist') or [])}" if fi >= 0 else f"-/{len(ctx.get('flist') or [])}")
+                        return "  ".join(parts)
                     imgv["seq_lbls"][:] = [l for l in imgv.get("seq_lbls", []) if l.winfo_exists()]
                     for l in imgv["seq_lbls"]:
-                        try: l.config(text=seq_txt)
+                        try:
+                            lctx = getattr(l, "_seq_ctx", None)
+                            if lctx is not None:
+                                l.config(text=_float_seq(lctx))
+                            else:
+                                l.config(text=_panel_seq())
                         except Exception: pass
 
                 def _hover_btn(w):
@@ -2070,18 +2681,27 @@ class ClassList:
                     b = tk.Button(parent, text=text, relief="flat", bd=0, highlightthickness=0,
                         padx=padx, pady=pady, bg=IMG_POP_BG, fg="#555555",
                         activebackground="#0078D4", activeforeground="white", command=cmd)
+                    b._img_nav_btn = True
                     orig_fg = b.cget("fg")
                     b.bind("<Enter>", lambda _e: b.config(bg="#0078D4", fg="white") if str(b.cget("state")) != "disabled" else None)
-                    b.bind("<Leave>", lambda _e: b.config(bg=IMG_POP_BG, fg=orig_fg))
+                    b.bind("<Leave>", lambda _e: b.config(bg=getattr(b, "_base_bg", IMG_POP_BG), fg=getattr(b, "_base_fg", orig_fg)))
                     b.pack(side=side, padx=outer_padx, pady=3)
                     return b
 
-                def _make_scope_btn(parent):
-                    """全局/章内切换按钮(面板与浮窗同款): 文字恒"全局" 蓝=全局 灰=章内; 所有实例状态同步"""
+                def _float_chapter(ctx):
+                    """浮窗当前章内状态: 独立fchapter_only(完全独立于面板/链接)"""
+                    return ctx.get("fchapter_only", imgv["chapter_only"]) if ctx is not None else imgv["chapter_only"]
+
+                def _make_scope_btn(parent, src="panel", ctx=None):
+                    """全局/章内切换按钮(面板与浮窗同款): 文字恒"全局" 蓝=全局 灰=章内
+                    src="panel"/"float" 标记触发来源: 浮窗用各自ctx的fchapter_only 与面板互不干扰"""
+                    chap = _float_chapter(ctx) if src == "float" else imgv["chapter_only"]
                     b = _hover_btn(tk.Button(parent, text="全局", relief="flat", bd=0, padx=1, pady=0,
-                                             bg="#0078D4" if not imgv["chapter_only"] else IMG_POP_BG,
-                                             fg="white" if not imgv["chapter_only"] else "#555555",
-                                             command=_toggle_chapter))
+                                             bg="#0078D4" if not chap else IMG_POP_BG,
+                                             fg="white" if not chap else "#555555",
+                                             command=lambda: _toggle_chapter(src, ctx)))
+                    b._scope_src = src
+                    b._scope_ctx = ctx
                     imgv["scope_btns"].append(b)
                     return b
 
@@ -2104,40 +2724,151 @@ class ClassList:
                     else:
                         _goto_img_entry(tgt)
 
-                def _toggle_chapter():
+                def _rebuild_float_list(ctx):
+                    """按ctx的fchapter_only重建该浮窗flist并定位到当前finfo所在页
+                    切换章内/全局不跳正文/面板 只刷新浮窗自身清单
+                    章内范围按浮窗当前图所在html定章(非面板当前章) 切换后保持当前图不跳到侧边栏的图
+                    flist格式=2-tuple(zip路径, 所在html) 与_open_img_float_for/_img_nav_detached一致"""
+                    info = ctx.get("finfo")
+                    # 从当前finfo的zip路径反查所在html(旧flist里找) 用于章内定章
+                    cur_html = None
+                    if info and isinstance(info, (tuple, list)) and len(info) > 1:
+                        zp = info[1]
+                        cur_html = next((f for z, f in (ctx.get("flist") or []) if z == zp), None)
+                    try:
+                        with zipfile.ZipFile(self.epub_path, 'r') as z:
+                            if ctx.get("fchapter_only", False):
+                                # 章内: 按浮窗当前图所在html定章(非面板当前章) 保持当前图不跳
+                                ents = _chapter_ents(cur_html) if cur_html else _chapter_ents()
+                                lst = [(_resolve_img_zip(t[2], t[5]), t[5]) for t in ents]
+                            else:
+                                # 全局: _reading_imgs返回3-tuple(zip,html,offset) → 取前两项
+                                lst = [(a, b) for a, b, _o in _reading_imgs(z)]
+                    except Exception:
+                        lst = []
+                    ctx["flist"] = lst
+                    if not lst:  # 当前范围无图: 清空浮窗
+                        ctx["fidx"] = -1; ctx["finfo"] = None; _img_repaint(); return
+                    if info is None:  # 无当前目标: 从头
+                        ctx["fidx"] = 0; ctx["finfo"] = (posixpath.basename(lst[0][0]), lst[0][0], -1); _img_repaint(); return
+                    zp = info[1] if isinstance(info, (tuple, list)) and len(info) > 1 else None
+                    for i, (z2, _f) in enumerate(lst):
+                        if z2 == zp:
+                            ctx["fidx"] = i; ctx["finfo"] = (posixpath.basename(z2), z2, -1); _img_repaint(); return
+                    # 当前图不在新范围: 保持当前图不跳到首图(序号标-1表示不在当前清单内)
+                    ctx["fidx"] = -1; _img_repaint()
+
+                def _sync_scope_btns():
+                    """按各按钮的_scope_src同步颜色: 面板=chapter_only 浮窗=各自ctx的_float_chapter()"""
+                    imgv["scope_btns"][:] = [b for b in imgv["scope_btns"] if b.winfo_exists()]
+                    for b in imgv["scope_btns"]:
+                        src = getattr(b, "_scope_src", "panel")
+                        chap = _float_chapter(getattr(b, "_scope_ctx", None)) if src == "float" else imgv["chapter_only"]
+                        bg = IMG_POP_BG if chap else "#0078D4"
+                        fg = "#555555" if chap else "white"
+                        b.config(bg=bg, fg=fg)
+                        b._base_bg, b._base_fg = bg, fg
+
+                def _toggle_chapter(src="panel", ctx=None):
+                    # 链接态浮窗章内状态与面板共享: 任一侧切换都同步两侧; 否则各自独立
+                    linked = _link_float()
+                    if src == "float":
+                        ctx["fchapter_only"] = not ctx.get("fchapter_only", False)
+                        if ctx.get("link"):  # 链接: 同步面板chapter_only并刷新面板显示
+                            was_chapter = imgv["chapter_only"]
+                            imgv["chapter_only"] = ctx["fchapter_only"]
+                            ps = getattr(self, "_persist_search_state", None)
+                            if ps is not None: ps['chapter_only'] = imgv["chapter_only"]
+                            _sync_scope_btns()
+                            _rebuild_float_list(ctx)
+                            if imgv["chapter_only"]:
+                                ents = _chapter_ents()
+                                _show_img_nojump(ents[0] if ents else None)
+                            else:
+                                if was_chapter: _goto_current_img_target()
+                                _img_repaint()
+                            return
+                        _sync_scope_btns()
+                        _rebuild_float_list(ctx)
+                        return
+                    # 面板触发: 切共享chapter_only 更新面板显示
                     was_chapter = imgv["chapter_only"]
-                    imgv["chapter_only"] = not imgv["chapter_only"]
+                    imgv["chapter_only"] = not was_chapter
                     # 预览窗全局/章内状态写入局部记忆(随设置自动落盘)
                     ps = getattr(self, "_persist_search_state", None)
                     if ps is not None: ps['chapter_only'] = imgv["chapter_only"]
-                    bg = IMG_POP_BG if imgv["chapter_only"] else "#0078D4"
-                    fg = "#555555" if imgv["chapter_only"] else "white"
-                    # 同步所有实例(面板/浮窗)的颜色与hover基础色 避免离开时恢复旧蓝
-                    imgv["scope_btns"][:] = [b for b in imgv["scope_btns"] if b.winfo_exists()]
-                    for b in imgv["scope_btns"]:
-                        b.config(bg=bg, fg=fg)
-                        b._base_bg, b._base_fg = bg, fg
+                    if linked is not None:  # 链接: 同步该链接浮窗fchapter_only并重建其清单(保持当前图)
+                        linked["fchapter_only"] = imgv["chapter_only"]
+                    _sync_scope_btns()
                     if imgv["chapter_only"]:  # 只显示本章首图: 不加载/不跳转正文 不改tagsel(避免误选闭合html)
                         ents = _chapter_ents()
                         _show_img_nojump(ents[0] if ents else None)  # 本章无图则清空预览
                     else:
                         if was_chapter: _goto_current_img_target()  # 章内→全局: 停在刚才目标 不从头开始
                         _img_repaint()
+                    if linked is not None:  # 链接: 重建浮窗清单(当前图不在新范围时保持当前图)
+                        _rebuild_float_list(linked)
 
-                def _img_btn_row(parent, compact=False):
+                def _img_btn_row(parent, compact=False, ctx=None):
                     """公共按钮行: 删除引用/←/→; 右端原始分辨率+spine序号(浮窗的全局按钮紧贴序号左侧)
-                    compact=True(侧边栏面板)按钮宽度减半 全局按钮在面板头部 浮窗保持原宽度"""
+                    compact=True(侧边栏面板)按钮宽度减半 全局按钮在面板头部 浮窗保持原宽度
+                    ctx=浮窗上下文(浮窗按钮行传入; 面板为None)"""
                     padx, pady = (4, 0) if compact else (8, 2)
                     bf = tk.Frame(parent, bg=IMG_POP_BG)
-                    _mk_img_b(bf, "删除引用", _delete_ref, padx=2, pady=pady, outer_padx=1)
+                    _mk_img_b(bf, "删除引用", lambda: _delete_ref(ctx), padx=2, pady=pady, outer_padx=1)
                     tk.Frame(bf, width=1, bg=IMG_SEP).pack(side="left", fill="y", padx=0)
-                    _mk_img_b(bf, "←", lambda: _img_nav(True), padx=2, pady=pady, outer_padx=1)
-                    _mk_img_b(bf, "→", lambda: _img_nav(False), padx=2, pady=pady, outer_padx=1)
+                    _nav_call = (lambda rev: _img_nav(rev, jump=True)) if compact else (lambda rev: _float_nav(ctx, rev))
+                    _mk_img_b(bf, "←", lambda: _nav_call(True), padx=2, pady=pady, outer_padx=1)
+                    _mk_img_b(bf, "→", lambda: _nav_call(False), padx=2, pady=pady, outer_padx=1)
+                    def _toggle_img_link(ctx, btn):
+                        """链接开关(全局互斥: 本窗开链接则其它链接窗自动降级为独立态)
+                        关=浮窗翻图不影响正文+章内独立; 开=←/→同时跳转正文+章内共享
+                        开链接时面板(侧边栏)章内状态同步到浮窗(浮窗为主) 重建清单 并让侧边栏/正文同步到浮窗当前图片"""
+                        want = not ctx.get("link")
+                        if want:  # 互斥: 降级其它链接窗
+                            prev = _link_float()
+                            if prev is not None and prev is not ctx:
+                                prev["link"] = False
+                                _set_link_btn(prev, False)
+                        ctx["link"] = want
+                        _set_link_btn(ctx, want)
+                        if want:  # 开链接: 面板章内状态跟随浮窗(浮窗为主)
+                            imgv["chapter_only"] = ctx.get("fchapter_only", imgv["chapter_only"])
+                            ps = getattr(self, "_persist_search_state", None)
+                            if ps is not None: ps['chapter_only'] = imgv["chapter_only"]
+                            _sync_scope_btns()
+                            _rebuild_float_list(ctx)
+                            # 开链接: 侧边栏/正文同步到浮窗当前图片(切换html+定位引用)
+                            finfo = ctx.get("finfo")
+                            zp = finfo[1] if finfo and isinstance(finfo, (tuple, list)) and len(finfo) > 1 else None
+                            cur_html = next((f for z, f in (ctx.get("flist") or []) if z == zp), None) if zp else None
+                            if cur_html:
+                                def _locate():
+                                    content = txt.get("1.0", "end-1c")
+                                    cf = state.get("current_file")
+                                    for t in _img_entries(content):
+                                        if _resolve_img_zip(t[2], cf) == zp:
+                                            _goto_img_entry(t); return
+                                state["img_active"] = True; state["img_deleted"] = False
+                                if cur_html != state.get("current_file"):
+                                    load_content_to_text(cur_html, after_load=_locate, skip_chapter_preview=True)
+                                else:
+                                    _locate()
+                    if not compact:  # 浮窗: → 右侧加"链接"开关
+                        link_btn = _mk_img_b(bf, "链接", lambda: None, padx=2, pady=pady, outer_padx=1)
+                        link_btn.config(command=lambda: _toggle_img_link(ctx, link_btn))
+                        ctx["link_btn"] = link_btn
+                        _set_link_btn(ctx, bool(ctx.get("link")))
                     sl = tk.Label(bf, text="", bg=IMG_POP_BG, fg="#777777")
+                    sl._seq_ctx = ctx  # 浮窗序号标签绑定各自ctx(面板为None)
                     sl.pack(side="right", padx=6 if not compact else 3)
                     imgv["seq_lbls"].append(sl)
-                    if not compact:  # 浮窗: 全局按钮紧贴分辨率标签左侧
-                        _make_scope_btn(bf).pack(side="right", padx=(0, 2))
+                    if not compact:  # 浮窗: 全局按钮紧贴分辨率标签左侧, 置顶按钮再贴其左侧
+                        _make_scope_btn(bf, "float", ctx).pack(side="right", padx=(0, 2))
+                        pin = _mk_img_b(bf, "置顶", lambda: _float_pin_toggle(ctx["win"], ctx, "pinned", pin),
+                                        side="right", padx=2, pady=pady, outer_padx=(0, 2))
+                        ctx["pin_btn"] = pin
+                        _float_pin_set(ctx["win"], ctx, "pinned", ctx.get("pinned", False), pin)  # 建窗时恢复固定态
                     return bf
 
                 def _build_img_panel(parent):
@@ -2148,8 +2879,9 @@ class ClassList:
                     head = ttk.Frame(f); head.grid(row=0, column=0, sticky="ew", padx=(1, 2), pady=1)  # 靠左1px 贴合字体高度
                     lbl = tk.Label(head, text="未选中图片", bg="#F0F0F0", fg="#555555", anchor="w")
                     lbl.pack(side="left", fill="x", expand=True)
-                    _hover_btn(tk.Button(head, text="弹出", relief="flat", bd=0, padx=1, pady=0,
-                              bg=IMG_POP_BG, fg="#555555", command=_img_open_float)).pack(side="right")  # 先pack=更靠右
+                    _ip = _hover_btn(tk.Button(head, text="弹出", relief="flat", bd=0, padx=1, pady=0,
+                              bg=IMG_POP_BG, fg="#555555", command=lambda: _img_open_float(link_default=True))); _ip._img_pop = True
+                    _ip.pack(side="right")  # 先pack=更靠右
                     _make_scope_btn(head).pack(side="right", padx=(0, 1))  # 全局按钮恢复在弹出左侧 两标色间留1px
                     cv = tk.Canvas(f, bg="#1E1E1E", highlightthickness=0, height=60)  # 小请求高度: 经典PanedWindow按请求尺寸初分 60保证目录占大头
                     cv.grid(row=1, column=0, sticky="nsew")
@@ -2160,7 +2892,7 @@ class ClassList:
                     cv.bind("<Button-1>", lambda e: cv.focus_set())
                     cv.bind("<Left>", lambda e: (_img_nav(True), "break")[1]); cv.bind("<Right>", lambda e: (_img_nav(False), "break")[1])  # 键盘前后翻图(点击canvas获得焦点) break阻断冒泡到win浏览态切文件绑定
                     _img_btn_row(f, compact=True).grid(row=2, column=0, sticky="ew")
-                    imgv.update({"panel": f, "pcanvas": cv, "plabel": lbl})
+                    imgv.update({"pcanvas": cv, "plabel": lbl})
                     _ensure_cover_info()  # 无选中图时面板默认显示封面
                     # 首绘优先: 等画布真实映射且宽度>60后立即重绘(不等Configure防抖), 避免固定延时不可靠
                     def _first_img_paint(_n=0):
@@ -2200,26 +2932,66 @@ class ClassList:
                             self.win_size._states['toc_sash_v'] = bf.winfo_height()
                     except Exception: pass
 
-                def _img_open_float():
-                    """弹出浮窗(记忆大小位置) 常驻不自动关闭(仅X/Esc关闭); 面板转占位显示"""
-                    _ensure_cover_info()  # 无选中图时浮窗默认显示封面
-                    fw = imgv.get("float")
-                    if fw is not None and fw.winfo_exists():
-                        fw.deiconify(); fw.lift(); _img_repaint(); return
+                def _img_open_float(link_default=False, sync_chapter=True, finfo=None, force_global=False):
+                    """新建一个独立图片预览浮窗(可多开) 记忆大小位置(级联错位) 常驻不自动关闭(仅X/Esc关闭)
+                    每个浮窗有独立上下文ctx(win/cv/mode/link/fchapter_only/flist/fidx/finfo/pinned)
+                    link_default: 开链接默认值(面板弹出=True 侧边栏切图同步; 右键/双击=False 独立浏览)
+                    sync_chapter: True=章内状态同步面板(面板弹出/双击); False=沿用调用方预设(右键全局)
+                    finfo: 指定初始图片(外部指定); force_global: 强制全局清单(右键打开)
+                    链接互斥: 若新窗要链接 先把旧链接窗降级为独立态(全局最多1个链接窗)"""
+                    if finfo is None:
+                        _ensure_cover_info()
+                    ctx = {"win": None, "cv": None, "mode": self._img_mode_mem,
+                           "link": link_default, "fchapter_only": (imgv["chapter_only"] if sync_chapter else False),
+                           "flist": [], "fidx": -1, "finfo": None,
+                           "pinned": bool(state.get("img_pinned")), "link_btn": None, "pin_btn": None}
+                    if force_global:
+                        ctx["fchapter_only"] = False
+                    info = finfo or state.get("img_info")  # 优先用外部指定图 否则用面板当前图
+                    try:
+                        with zipfile.ZipFile(self.epub_path, 'r') as z:
+                            if ctx["fchapter_only"]:
+                                ents = _chapter_ents()
+                                ctx["flist"] = [(_resolve_img_zip(t[2], t[5]), t[5]) for t in ents]
+                            else:
+                                ctx["flist"] = [(a, b) for a, b, _o in _reading_imgs(z)]  # 与预览窗全局序同源
+                    except Exception:
+                        ctx["flist"] = []
+                    if info and ctx["flist"]:
+                        zp = info[1]
+                        ctx["fidx"] = next((i for i, (z2, _f) in enumerate(ctx["flist"]) if z2 == zp), 0)
+                        ctx["finfo"] = (posixpath.basename(zp), zp, info[2] if len(info) > 2 else -1)
+                    elif ctx["flist"]:
+                        ctx["fidx"] = 0; z0 = ctx["flist"][0][0]
+                        ctx["finfo"] = (posixpath.basename(z0), z0, -1)
+                    else:
+                        ctx["fidx"] = -1; ctx["finfo"] = None
+                    # 链接互斥: 新窗要链接时先把旧链接窗降级
+                    if link_default:
+                        prev = _link_float()
+                        if prev is not None:
+                            prev["link"] = False
+                            _set_link_btn(prev, False)
                     fw = tk.Toplevel(win); fw.title("图片预览")
-                    imgv["float"] = fw
+                    ctx["win"] = fw
                     rec = self.win_size.setup(fw, "image_popup", f"760x760+{self.root.winfo_x()+120}+{self.root.winfo_y()+60}", mode='cascade')
                     fw.bind('<Configure>', rec, add='+')
+                    br = _img_btn_row(fw, ctx=ctx)
+                    br.pack(fill="x")
                     canvas = tk.Canvas(fw, bg="#1E1E1E", highlightthickness=0)
                     canvas.pack(fill="both", expand=True)
-                    br = _img_btn_row(fw)
-                    br.pack(fill="x", before=canvas)
-                    imgv["fcv"] = canvas
-                    fr = {"x": 0, "y": 0, "moved": False}
-                    canvas.bind("<Button-1>", lambda e: (canvas.scan_mark(e.x, e.y), fr.update(x=e.x, y=e.y, moved=False), canvas.focus_set()))
-                    canvas.bind("<B1-Motion>", lambda e: (fr.__setitem__('moved', fr['moved'] or abs(e.x - fr['x']) + abs(e.y - fr['y']) > 6), canvas.scan_dragto(e.x, e.y, gain=1)))
-                    canvas.bind("<ButtonRelease-1>", lambda e: (not fr["moved"]) and _img_cycle())
-                    fw.bind("<Left>", lambda e: (_img_nav(True), "break")[1]); fw.bind("<Right>", lambda e: (_img_nav(False), "break")[1])  # 键盘前后翻图 break统一返回防冒泡
+                    ctx["cv"] = canvas
+                    imgv["floats"].append(ctx)
+                    canvas.bind("<Button-1>", lambda e: (canvas.scan_mark(e.x, e.y), canvas.focus_set()))
+                    canvas.bind("<B1-Motion>", lambda e: canvas.scan_dragto(e.x, e.y, gain=1))  # 100%模式超窗时按住拖动平移
+                    def _on_space(_e):
+                        # 空格切换 适配窗口⇄100%; 焦点在按钮时空格仍归按钮激活 不抢
+                        if isinstance(fw.focus_get(), tk.Button): return None
+                        _img_cycle(ctx); return "break"
+                    canvas.bind("<space>", _on_space)  # 画布获焦点时优先命中 break 阻止冒泡到Toplevel重复切换
+                    fw.bind("<space>", _on_space)
+                    canvas.bind("<Double-Button-1>", lambda e: (_img_cycle(ctx), "break")[1])  # 双击画布同样切换(拖动不会触发双击)
+                    fw.bind("<Left>", lambda e: (_float_nav(ctx, True), "break")[1]); fw.bind("<Right>", lambda e: (_float_nav(ctx, False), "break")[1])  # 键盘前后翻图(浮窗走独立/链接逻辑) break统一返回防冒泡
                     def _on_rc_f(_e):  # 拖动窗体不实时重绘 停止变化150ms后才按新尺寸重适配(与面板画布同款防抖)
                         # 仅位置移动(宽高未变)不重绘: 100%平移视图不被重置回左上
                         w, h = canvas.winfo_width(), canvas.winfo_height()
@@ -2228,57 +3000,113 @@ class ClassList:
                         if getattr(fw, "_rct", None): fw.after_cancel(fw._rct)
                         fw._rct = fw.after(150, _img_repaint)
                     fw.bind("<Configure>", lambda e: (rec(e), _on_rc_f(e)), add="+")
-                    state["img_popup"], state["img_update"] = fw, (lambda *_a: _img_repaint())
                     def _close_float(_e=None):
+                        # 记忆沿用最后关闭的窗: 几何(大小位置)与置顶态都以本窗为准
+                        try: self.win_size._states["image_popup"] = fw.winfo_geometry()
+                        except Exception: pass
+                        try:
+                            if getattr(fw, "_ds", None):
+                                fw.after_cancel(fw._ds); fw._ds = None  # 取消挂起的防抖记录 防关闭后被旧值覆盖
+                        except Exception: pass
                         try: fw.destroy()
                         except tk.TclError: pass
-                        if imgv.get("float") is fw:
-                            imgv["float"] = imgv["fcv"] = None
-                            if state.get("img_popup") is fw: state["img_popup"] = None
+                        if ctx in imgv["floats"]: imgv["floats"].remove(ctx)
+                        state["img_pinned"] = ctx.get("pinned", False)  # 置顶记忆沿用最后关闭的窗
                         _img_repaint()
                     fw.bind("<Escape>", _close_float)
                     fw.protocol("WM_DELETE_WINDOW", _close_float)
                     fw.lift(); fw.focus_set()  # 弹出即前置并抓焦点(←/→键盘翻图立即可用)
                     _img_repaint()  # 常驻: 不绑FocusOut自动关闭 点外部不关
+                    return fw
 
-                def _popup_image_popup(info, e=None):
-                    """图片浏览总入口: 浮窗存活→就地更新(不重建不自动关闭); 否则面板停靠→面板显示 都无→弹浮窗"""
+                def _open_img_float_for(zp):
+                    """外部(class文件树)用图片浮窗打开该图: 独立浏览(非链接) 全局清单 新建一个浮窗"""
+                    return _img_open_float(link_default=False, sync_chapter=False,
+                                           finfo=(posixpath.basename(zp), zp, -1), force_global=True)
+
+                def _img_nav_detached(ctx, rev):
+                    """浮窗ctx的←/→: 未链接=只翻独立清单(不改侧栏/正文); 链接=联动预览窗跳转并跟随
+                    链接态翻图时按ctx的fchapter_only决定章内/全局范围(临时同步chapter_only供_img_nav使用)"""
+                    lst = ctx.get("flist") or []
+                    if not lst: return
+                    if ctx.get("link"):
+                        # 链接联动: 临时让_img_nav按浮窗的章内状态翻图(面板chapter_only不受影响)
+                        saved_co = imgv.get("chapter_only")
+                        imgv["chapter_only"] = ctx.get("fchapter_only", saved_co)
+                        try:
+                            _img_nav(rev, jump=True)  # 联动: 预览窗跳转 其img_info随之更新
+                        finally:
+                            imgv["chapter_only"] = saved_co  # 恢复面板状态
+                        info = state.get("img_info")
+                        if info:
+                            idx = next((i for i, (z2, _f) in enumerate(lst) if z2 == info[1]), None)
+                            if idx is not None: ctx["fidx"] = idx
+                            _zp = info[1] if isinstance(info, (tuple, list)) and len(info) > 1 else None
+                            _off = info[2] if isinstance(info, (tuple, list)) and len(info) > 2 else -1
+                            ctx["finfo"] = (posixpath.basename(_zp), _zp, _off)  # basename保持标题一致
+                        _img_repaint(); return
+                    n = len(lst)
+                    cur = ctx.get("fidx", -1)
+                    if cur < 0:  # 当前图不在清单内: →到首图 ←到末图
+                        k = 0 if not rev else n - 1
+                    else:  # 环绕: 首图←到尾图 尾图→到首图
+                        k = (cur + (-1 if rev else 1)) % n
+                    ctx["fidx"] = k
+                    z2, _f = lst[k]
+                    ctx["finfo"] = (posixpath.basename(z2), z2, -1)
+                    _img_repaint()
+
+                def _float_nav(ctx, rev):
+                    """浮窗←/→统一入口: 独立清单(链接时联动预览窗); 面板按钮直接走 _img_nav(jump=True)"""
+                    return _img_nav_detached(ctx, rev)
+
+                def _popup_image_popup(info, e=None, auto=False):
+                    """图片浏览总入口: 有链接态浮窗→同步该窗; 否则面板停靠→面板显示 都无→弹浮窗
+                    auto=True: 程序自动选中(切文件的首图选中/翻图跳转)只就地刷新已有可见面板或链接浮窗,
+                    绝不新建浮窗(浮窗只由双击图片引用/面板「弹出」按钮触发)
+                    独立态浮窗不受正文选图影响(各自浏览) 链接互斥保证全局最多1个链接窗"""
                     if info:
                         state["img_info_file"] = state.get("current_file")  # 正文点选/跳转的图片归属当前html
                         state["img_active"] = True  # 直接点图也算主动选中 下次切图从该图继续
                         state["img_deleted"] = False; state["img_deleted_seq"] = ""
-                    old = state.get("img_popup")
-                    if old is not None and old.winfo_exists() and callable(state.get("img_update")):
-                        try:
-                            state["img_info"] = info; state["img_update"]()  # 就地切换图片
-                            return
-                        except tk.TclError: pass
-                    if old is not None:
-                        try: old.destroy()
-                        except tk.TclError: pass
-                        if imgv.get("float") is old: imgv["float"] = imgv["fcv"] = None
-                        if state.get("img_popup") is old: state["img_popup"] = None
                     state["img_info"] = info
-                    imgv["mode"] = "fitwin"
+                    # 链接态浮窗(全局最多1个): 面板切图→该窗跟随
+                    linked = _link_float()
+                    if linked is not None and info:
+                        _zp = info[1] if isinstance(info, (tuple, list)) and len(info) > 1 else None
+                        _off = info[2] if isinstance(info, (tuple, list)) and len(info) > 2 else -1
+                        linked["finfo"] = (posixpath.basename(_zp), _zp, _off)
+                        linked["fidx"] = next((i for i, (z2, _f) in enumerate(linked.get("flist") or []) if z2 == _zp), -1)
+                        _img_repaint()  # 就地刷新(面板+链接浮窗)
+                        return
                     if (imgv.get("pcanvas") is not None and imgv["pcanvas"].winfo_exists()
                             and imgv["pcanvas"].winfo_ismapped()):
                         _img_repaint()  # 侧边栏图片面板可见: 面板就地显示
+                    elif not auto:
+                        _img_open_float()  # 无可见侧边栏: 弹图片浮窗(仅双击图片引用/按钮弹出)
                     else:
-                        _img_open_float()  # 无可见侧边栏: 弹图片浮窗
+                        _img_repaint()  # 自动选中且无宿主: 只记录当前图(面板/浮窗之后打开时按img_info显示) 不弹窗
 
-                def _delete_ref():
-                    """删除图片全链同步(均写入内存 点「保存」才落盘): 当前文件img代码块+其他html全部引用+文件树节点+文件+OPF引用"""
-                    info = state.get("img_info")
+                def _delete_ref(ctx=None):
+                    """删除图片全链同步(均写入内存 点「保存」才落盘): 当前文件img代码块+其他html全部引用+文件树节点+文件+OPF引用
+                    ctx=浮窗上下文(浮窗按钮传入; 面板为None 用面板当前img_info)"""
+                    info = (ctx.get("finfo") if ctx is not None else state.get("img_info"))
                     if not info: return
-                    src, zp, off = info
-                    host = imgv["float"] if imgv.get("float") and imgv["float"].winfo_exists() else win
-                    if not messagebox.askyesno("确认", f"删除图片 {src} ?\n将删除img代码块、全部引用及文件与OPF项(点「保存」后生效)", parent=host): return
+                    src, zp, off = info[0], info[1], (info[2] if len(info) > 2 else -1)
+                    host = ctx["win"] if ctx is not None and ctx.get("win") and ctx["win"].winfo_exists() else win
                     content = txt.get("1.0", "end-1c")
+                    cf = state.get("current_file")
+                    # 浮窗ctx的finfo[0]是basename: 用zip路径在当前正文里反查真实src(可能为相对路径)
+                    if ctx is not None:
+                        hit = [t for t in _img_entries(content) if _resolve_img_zip(t[2], cf) == zp]
+                        if hit: src = min(hit, key=lambda x: abs(x[0] - off))[2]
+                    if not messagebox.askyesno("确认", f"删除图片 {src} ?\n将删除img代码块、全部引用及文件与OPF项(点「保存」后生效)", parent=host): return
                     cands = [t for t in _img_entries(content) if t[2] == src]
                     if not cands: return messagebox.showwarning("提示", "正文内未找到该图片引用", parent=host)
-                    sp0 = min(cands, key=lambda x: abs(x[0] - off))
                     # 删除前快照原分辨率/序号 删除后保留到切换下一张为止
-                    seq_snap = next((l.cget("text") for l in imgv.get("seq_lbls", []) if l.winfo_exists()), "")
+                    seq_lbls = imgv.get("seq_lbls", [])
+                    seq_snap = next((l.cget("text") for l in seq_lbls if l.winfo_exists() and
+                                     (getattr(l, "_seq_ctx", None) == ctx if ctx is not None else getattr(l, "_seq_ctx", None) is None)), "")
                     if not seq_snap:
                         parts = []
                         if (dims := imgv.get("img_dims", {}).get(zp)): parts.append(f"{dims[0]}x{dims[1]}")
@@ -2306,6 +3134,7 @@ class ClassList:
                                 order.append(pth)
                             _walk(c)
                     _walk("")
+                    self._invalidate_file_order()  # 删了图片文件节点: 全序缓存作废
                     try:
                         with zipfile.ZipFile(self.epub_path, 'r') as z:
                             for f in order:
@@ -2322,16 +3151,48 @@ class ClassList:
                         logger.warning(f"图片引用清理失败: {ex}")
 
                 def _img_after_delete(zp):
-                    """删除后留在原位置: 保留img_info/分辨率/序号快照供继续翻图, 切到下一张才清除"""
+                    """删除后留在原位置: 保留img_info/分辨率/序号快照供继续翻图, 切到下一张才清除
+                    各浮窗: 重建自身清单; 若当前图正是被删的图 则前进到清单内下一张(无图则清空)"""
                     for d in (photos, ppm_cache):
                         for k in [k for k in d if k[0] == zp]: d.pop(k, None)
                     _img_warm.difference_update({(zp, 720), (zp, 0)})
                     imgv["reading_imgs"] = None  # manifest/spine与正文已变 阅读顺序序号缓存失效重算
                     state["img_deleted"] = True  # 区分"刚删掉图片"与"本章本来无图"
                     state["img_active"] = True  # 保留当前位置 使上下张能从原偏移继续
+                    for ctx in _floats():
+                        old_i = ctx.get("fidx", -1)
+                        _rebuild_float_list(ctx)
+                        fi = ctx.get("finfo")
+                        if fi and fi[1] == zp:  # 浮窗当前图被删: 前进到下一张 不显示已删图
+                            lst = ctx.get("flist") or []
+                            if lst:
+                                k = min(old_i, len(lst) - 1) if old_i >= 0 else 0
+                                ctx["fidx"] = k; z2 = lst[k][0]
+                                ctx["finfo"] = (posixpath.basename(z2), z2, -1)
+                            else:
+                                ctx["fidx"] = -1; ctx["finfo"] = None
                     _img_repaint()
 
-                def _img_nav(rev):
+                def _show_img_float_only(t):
+                    """浮窗未链接时翻图: 只换浮窗/面板里的图, 不跳转正文(不滚动/不改选中/不切文件)"""
+                    state["img_deleted"] = False; state["img_deleted_seq"] = ""
+                    if not t:
+                        state["img_info"] = None; state["img_info_file"] = None; state["img_active"] = False
+                        _img_repaint(); return
+                    src = t[2]
+                    fp = t[5] if len(t) > 5 else state.get("current_file")
+                    off = t[0] if fp == state.get("current_file") else -1
+                    state["img_info"] = (src, _resolve_img_zip(src, fp), off)
+                    state["img_info_file"] = fp
+                    state["img_active"] = True
+                    _img_repaint()
+
+                def _nav_show(t, jump):
+                    """翻图落点: 链接=跳转正文(原逻辑); 未链接=只更新浮窗图片"""
+                    if jump: _goto_img_entry(t)
+                    else: _show_img_float_only(t)
+
+                def _img_nav(rev, jump=True):
                     """上/下一张: 全局=按全书图片流从前到后(文件内到边界必须跨文件 不在文件内环绕); 章内=仅当前章节内循环
                     未选中图片时兜底选中当前文件首/末图"""
                     if imgv.get("chapter_only"):
@@ -2340,10 +3201,18 @@ class ClassList:
                             _show_img_nojump(None); return
                         info = state.get("img_info")
                         cur_file = state.get("img_info_file")
+                        cf = state.get("current_file")
                         # 默认只是预览首图 不算选中: 第一次→必须从头开始(第一张)
-                        cur = next((i for i, t in enumerate(ents)
-                                    if state.get("img_active") and info and t[2] == info[0] and
-                                    (len(t) > 5 and t[5] == cur_file or abs(t[0] - info[2]) < 8)), None)
+                        # 当前图定位: 同文件优先按偏移(重名gaiji外字各占一张, 只按src会永远命中第一张→翻不动), 跨文件才按文件+src
+                        cur = None
+                        if state.get("img_active") and info:
+                            if info[2] >= 0 and cur_file in (None, cf):
+                                cur = next((i for i, t in enumerate(ents)
+                                            if len(t) > 5 and t[5] == cf and abs(t[0] - info[2]) < 8), None)
+                            if cur is None:
+                                cur = next((i for i, t in enumerate(ents)
+                                            if t[2] == info[0] and
+                                            (not cur_file or (len(t) > 5 and t[5] == cur_file))), None)
                         tgt = ents[0] if not rev else ents[-1]
                         if state.get("img_deleted") and info:
                             tgt = _nav_after_delete(ents, rev, info[2], cur_file, chapter=True) or tgt
@@ -2352,6 +3221,8 @@ class ClassList:
                             if 0 <= k < len(ents): tgt = ents[k]
                         # 章内显式切图要跳到图片引用位置; 图片在别的html时先切文件再等补插完成定位
                         fp = tgt[5] if len(tgt) > 5 else state.get("current_file")
+                        if not jump:
+                            _show_img_float_only(tgt); return
                         if fp and fp != state.get("current_file"):
                             load_content_to_text(fp, after_load=lambda: _goto_img_entry(tgt), skip_chapter_preview=True)
                         else:
@@ -2362,31 +3233,24 @@ class ClassList:
                         info = None  # 章内刚显示的图片属于别的文件时 全局导航不拿其偏移在当前文件误匹配
                     content = txt.get("1.0", "end-1c")
                     ents = _img_entries(content)
-                    if not ents: return _img_nav_cross(rev)
-                    if info is None: return _goto_img_entry(ents[0] if not rev else ents[-1])
+                    if not ents: return _img_nav_cross(rev, jump)
+                    if info is None: return _nav_show(ents[0] if not rev else ents[-1], jump)
                     src, zp, off = info
                     if state.get("img_deleted"):
                         if (tgt := _nav_after_delete(ents, rev, off)) is not None:
-                            _goto_img_entry(tgt); return
-                        return _img_nav_cross(rev)
+                            _nav_show(tgt, jump); return
+                        return _img_nav_cross(rev, jump)
                     cur = next((i for i, t in enumerate(ents) if t[2] == src and abs(t[0] - off) < 8), None)
                     if cur is not None:
                         k = cur + (-1 if rev else 1)
                         if 0 <= k < len(ents):  # 文件内下一张(不环绕: 到边界走跨文件 全书顺序)
-                            _goto_img_entry(ents[k])
+                            _nav_show(ents[k], jump)
                             return
-                    _img_nav_cross(rev)
+                    _img_nav_cross(rev, jump)
 
-                def _img_nav_cross(rev):
+                def _img_nav_cross(rev, jump=True):
                     """跨文件翻图: 按文件树全序从当前文件向目标方向逐文件扫图片引用(联动加载html并选中img行)"""
-                    order = []
-                    def _walk(item):
-                        for c in ftree.get_children(item):
-                            p = ftree.item(c, "tags")[0]
-                            if not p.endswith('/'): order.append(p)
-                            _walk(c)
-                    _walk("")
-                    texts = [p for p in order if not p.lower().endswith(exts)]
+                    texts = [p for p in _file_order() if not p.lower().endswith(exts)]
                     cf = state.get("current_file")
                     if cf not in texts: return
                     i = texts.index(cf)
@@ -2397,6 +3261,8 @@ class ClassList:
                                 ents = _img_entries(get_cached_content(f, z))
                                 if ents:
                                     tgt = ents[0] if not rev else ents[-1]
+                                    if not jump:
+                                        _show_img_float_only(tgt); return
                                     load_content_to_text(f, after_load=lambda: _goto_img_entry(tgt), skip_chapter_preview=True)
                                     return
                     except Exception as ex:
@@ -2404,17 +3270,17 @@ class ClassList:
                     logger.info("未找到其他图片引用")
 
                 def _goto_img_entry(t):
-                    """跳转选中图片引用: 滚动到该img标签并恢复点选+下划线+图片面板/浮窗"""
+                    """跳转选中图片引用: 滚动到该img标签并恢复点选+下划线+图片面板/浮窗
+                    自动跳转(切文件首图选中/翻图)只刷新已有面板或已打开浮窗, 不主动弹独立预览窗"""
                     content = txt.get("1.0", "end-1c")
                     txt.see(to_tk_idx(t[0], content))
                     _select_tag(t[0] + 1)
                     _mark_imgsel()
                     if info := _current_img_info():
                         state["img_active"] = True
-                        _popup_image_popup(info)
+                        _popup_image_popup(info, auto=True)
 
                 win.after(60, _drain_ppm_done)  # UI线程轮询后台解码完成(线程安全)
-                win.after(600, _schedule_warmup)  # 窗口稳定后后台预热解码(防重复)
 
                 # ===== 目录侧边栏/浮窗: nav/ncx双源提取(仅原始目录不修改) 蓝选跳转 可弹出浮窗 右键编辑 =====
                 toc = {"mode": (getattr(self, "_persist_search_state", None) or {}).get('toc_mode', 'collapsed'),
@@ -2522,24 +3388,15 @@ class ClassList:
                     return bool(toc["entries"])
 
                 def _toc_jump(href):
-                    """目录跳转: 加载href对应文件 锚点行标黄; 无锚点(如2.epub表纸)标首个正文行"""
+                    """目录跳转: 加载href对应文件并标黄锚点所在行
+                    无锚点(表紙/目次/奥付等整文件条目)或锚点在正文里找不到时不标黄(原兜底会误标<div class="main">这类结构行)"""
                     fp, _, anch = href.partition('#')
                     def _locate():
                         txt.tag_remove("tocline", "1.0", "end")  # 每次跳转清除上次锚点行标黄
+                        if not anch: return  # 无锚点: 只加载文件, 不标黄
                         content = txt.get("1.0", "end-1c")
-                        m = re.search(r'id\s*=\s*["\']%s["\']' % re.escape(anch), content, re.I) if anch else None
-                        if not m:
-                            body = re.search(r'<body\b[^>]*>', content, re.I)  # 无锚点兜底: 首个非空正文行
-                            if body:
-                                line_no = content.count('\n', 0, body.end()) + 2
-                                lines = content.splitlines()
-                                while line_no <= len(lines) and not lines[line_no - 1].strip(): line_no += 1
-                                if line_no <= len(lines):
-                                    txt.tag_config("tocline", background="#FFF2A8")
-                                    txt.tag_add("tocline", f"{line_no}.0", f"{line_no}.end")
-                                    txt.tag_lower("tocline")
-                                    txt.see(f"{line_no}.0")
-                            return
+                        m = re.search(r'id\s*=\s*["\']%s["\']' % re.escape(anch), content, re.I)
+                        if not m: return  # 锚点不存在(死锚点): 不标黄
                         idx = to_tk_idx(m.start(), content)
                         line = str(idx).split('.')[0]
                         txt.tag_config("tocline", background="#FFF2A8")  # 淡黄整行
@@ -2559,24 +3416,16 @@ class ClassList:
                         try: tree.selection_set(str(manual)); tree.focus(str(manual)); tree.see(str(manual))
                         except Exception: pass
                         return  # 用户手动选中跳转: 保持选中该条目(不按当前html重选)
-                    # 文件树全序(供"往回最近"比较)
-                    order = []
-                    def _walk(item):
-                        for c in ftree.get_children(item):
-                            pth = ftree.item(c, "tags")[0]
-                            if not pth.endswith('/'): order.append(pth)
-                            _walk(c)
-                    _walk("")
+                    # 文件树全序(供"往回最近"比较; 缓存+rank字典, 原每次切文件都递归走树且循环内order.index为O(条目×文件))
+                    rank = _file_rank()
                     idx = None
                     for i, en in enumerate(toc["entries"]):
                         if en['href'].split('#')[0] == cf: idx = i  # 同文件多条目取最后
                     if idx is None:
-                        best_rank, cf_rank = -1, order.index(cf) if cf in order else -1
+                        best_rank, cf_rank = -1, rank.get(cf, -1)
                         for i, en in enumerate(toc["entries"]):
-                            fp = en['href'].split('#')[0]
-                            if fp in order:
-                                r = order.index(fp)
-                                if r <= cf_rank and r > best_rank: best_rank, idx = r, i  # 往回最近
+                            r = rank.get(en['href'].split('#')[0], -1)
+                            if r >= 0 and r <= cf_rank and r > best_rank: best_rank, idx = r, i  # 往回最近
                     if idx is None and toc["entries"]: idx = 0  # 全部在cf之后 兜底首条
                     if idx is None: return
                     try:
@@ -2644,13 +3493,8 @@ class ClassList:
                                    for it in soup.find_all('item') if it.get('href')]
                             man_imgs = {p for i, p in man if posixpath.splitext(p)[1].lower() in exts}
                             man_htmls = {p for i, p in man if posixpath.splitext(p)[1].lower() in ('.xhtml', '.html', '.htm')}
-                            htmls = []
-                            def _walk(item):
-                                for c in ftree.get_children(item):
-                                    pth = ftree.item(c, "tags")[0]
-                                    if not pth.endswith('/') and posixpath.splitext(pth)[1].lower() in ('.xhtml', '.html', '.htm'): htmls.append(pth)
-                                    _walk(c)
-                            _walk("")
+                            htmls = [p for p in _file_order()
+                                     if posixpath.splitext(p)[1].lower() in ('.xhtml', '.html', '.htm')]
                             used = set()
                             for fp in htmls:  # 按每个html自己的目录解析src 不依赖当前文件
                                 for t in _img_entries(get_cached_content(fp, z)):
@@ -2693,16 +3537,18 @@ class ClassList:
                     hsb = ttk.Scrollbar(tf, orient="horizontal", command=tree.xview)  # 横向滚动条: 长标题/路径显示不全
                     hsb.pack(side="bottom", fill="x")
                     tree.pack(side="left", fill="both", expand=True); tree.config(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-                    hsep = tk.Frame(tf, bg="#D0D0D0", height=1)  # 放在tf层 避免Treeview横向滚动裁切
+                    hsep = tk.Frame(tf, bg="#D0D0D0", height=1)  # 放在tf层 避免Treeview横向裁切
                     def _place_hsep(_e=None, _n=0):
+                        """标题行下沿画1px浅色分割线: 高度每次按实际布局现算(表头高度随主题/字体变),
+                        行未布局完成时(bbox空或y<=0)重试而不缓存, 否则会把1px线钉在y=0被上边框盖住"""
                         try:
                             if not tf.winfo_exists() or not tree.winfo_exists(): return
-                            if toc.get("hsep_h") is None:
-                                kid = tree.get_children("")
-                                bb = tree.bbox(kid[0]) if kid else None
-                                if not bb and _n < 20:
-                                    tree.after(60, lambda: _place_hsep(None, _n + 1)); return
-                                if bb: toc["hsep_h"] = max(1, int(bb[1]))
+                            kid = tree.get_children("")
+                            bb = tree.bbox(kid[0]) if kid else None
+                            if bb and bb[1] > 0:
+                                toc["hsep_h"] = max(1, int(bb[1]))  # 表头高度=首行y偏移
+                            elif _n < 20:
+                                tree.after(60, lambda: _place_hsep(None, _n + 1)); return
                             hh = toc.get("hsep_h") or 25
                             hsep.place(in_=tf, x=tree.winfo_x(), y=tree.winfo_y() + hh - 1,
                                        width=tree.winfo_width(), height=1)
@@ -2777,8 +3623,33 @@ class ClassList:
                     bf.pack_propagate(False)  # 记忆底部窗格高度=分割线位置(tf stretch=always吸收多余空间 记顶部无效)
                     sp.add(bf, stretch="never", minsize=110, sticky="nsew")
                     _build_img_panel(bf)
-                    imgv["sp"], imgv["tf"], imgv["bf"] = sp, tf, bf
+                    imgv["bf"] = bf
                     sp.bind("<ButtonRelease-1>", lambda e: _save_sash_v(), add="+")
+
+                def _raise_toc_floats(_e=None):
+                    """所有存活独立浮窗目录置前(保证始终在预览窗/主窗之上)"""
+                    for x in list(getattr(self, "_toc_float_wins", [])):
+                        try:
+                            if x.winfo_exists(): x.lift()
+                        except Exception: pass
+
+                def _reg_toc_float(w):
+                    """登记浮窗目录并置前(后弹出在上)"""
+                    try: self._toc_float_wins[:] = [x for x in self._toc_float_wins if x.winfo_exists() and x is not w]
+                    except Exception: self._toc_float_wins[:] = []
+                    self._toc_float_wins.append(w)
+                    if not getattr(self, "_toc_float_raise_bound", False):  # 主窗获取焦点/被点击时浮窗跟随置前
+                        self._toc_float_raise_bound = True
+                        try:
+                            cw.bind("<FocusIn>", _raise_toc_floats, add="+")
+                            cw.bind("<Button-1>", _raise_toc_floats, add="+")
+                        except Exception: pass
+                    _raise_toc_floats()
+
+                def _unreg_toc_float(w):
+                    """注销浮窗目录登记"""
+                    try: self._toc_float_wins[:] = [x for x in self._toc_float_wins if x is not w]
+                    except Exception: pass
 
                 def _pop_toc():
                     """弹出为独立浮窗(记忆大小位置 仅目录) / 停靠回左侧栏(目录+图片面板)"""
@@ -2787,31 +3658,41 @@ class ClassList:
                         if toc.get("frame"): toc["frame"].destroy(); toc["frame"] = None; toc["tree"] = None
                         _save_sash_pos()
                         if str(left) in [str(p) for p in pw.panes()]: pw.forget(left)  # 未托管时跳过(状态还原路径) Tcl_Obj须转str比较
-                        toc["mode"] = "float"
+                        toc["mode"] = "float"; toc["float_hidden"] = False
                         tfw = tk.Toplevel(win)
+                        try: tfw.transient(win)  # 始终置于预览窗之上(避免被预览窗覆盖)
+                        except Exception: pass
                         tfw.title("目录")
                         rec = self.win_size.setup(tfw, "toc_float", f"340x520+{win.winfo_rootx()-350}+{win.winfo_rooty()+40}", mode='cascade')
                         tfw.bind('<Configure>', rec, add='+')
                         _build_toc_content(tfw)
                         toc["float"] = tfw
+                        try: tfw.deiconify()
+                        except Exception: pass
+                        _reg_toc_float(tfw)  # 登记+置前(后弹出在上)
                         def _on_float_close():
-                            toc["float"] = None; tfw.destroy()
-                            toc["mode"] = "docked"   # 关浮窗自动停靠回侧边栏
+                            toc["float"] = None; _unreg_toc_float(tfw); tfw.destroy()
+                            toc["mode"] = "docked"; toc["float_hidden"] = False   # 关浮窗自动停靠回侧边栏
                             _build_dock(left); _dock_left()
                             _update_colorblock()
                         tfw.protocol("WM_DELETE_WINDOW", _on_float_close)
                     elif toc["mode"] == "float":
-                        if toc.get("float"): toc["float"].destroy(); toc["float"] = None
-                        toc["mode"] = "docked"
+                        if toc.get("float"):
+                            _unreg_toc_float(toc["float"]); toc["float"].destroy(); toc["float"] = None
+                        toc["mode"] = "docked"; toc["float_hidden"] = False
                         _build_dock(left); _dock_left()
                     _update_colorblock()
 
                 def _toggle_sidebar():
-                    """入口色块点击: 停靠⇄折叠; 浮窗态切换浮窗显隐"""
+                    """入口色块点击: 停靠⇄折叠; 浮窗态切换浮窗显隐(隐藏时色块变灰)"""
                     if toc["mode"] == "float":
                         f = toc.get("float")
-                        if f and f.winfo_exists():  # 可见则隐藏 否则唤出
-                            (f.withdraw if f.winfo_viewable() else f.deiconify)()
+                        if f and f.winfo_exists():  # 可见则隐藏 否则唤出并置顶
+                            if f.winfo_viewable():
+                                f.withdraw(); toc["float_hidden"] = True
+                            else:
+                                f.deiconify(); f.lift(); toc["float_hidden"] = False
+                            _update_colorblock()
                         return
                     _toc_close_order()
                     if toc["mode"] == "docked":
@@ -2819,18 +3700,22 @@ class ClassList:
                     else:
                         if not toc["meta"] and not _load_toc():
                             return messagebox.showwarning("警告", "未找到目录条目")
+                        if (getattr(self, "_persist_search_state", None) or {}).get("toc_mode") == "float":
+                            # 记忆为弹出态: 入口唤出独立浮窗(还原弹出形态, 而非停靠)
+                            toc["mode"] = "docked"; _pop_toc(); return
                         if not toc["frame"]: _build_dock(left)
                         _dock_left(); toc["mode"] = "docked"
                     _update_colorblock()
 
-                def _update_colorblock():
-                    toc_btn.config(bg="#0078D4" if toc["mode"] != "collapsed" else "#909090",
-                                   fg="white" if toc["mode"] != "collapsed" else "#DDDDDD")
+                def _update_colorblock(sync=True):
+                    _vis = toc["mode"] != "collapsed" and not toc.get("float_hidden")
+                    toc_btn.config(bg="#0078D4" if _vis else "#909090",
+                                   fg="white" if _vis else "#DDDDDD")
                     # 停靠态: 搜索行不显示☰(折叠入口改用侧边栏「目录」文字) 折叠/浮窗态: 搜索行显示☰
                     if toc["mode"] == "docked": toc_btn.pack_forget()
                     else: toc_btn.pack(side="left", padx=(2, 4), before=se)
                     ps = getattr(self, "_persist_search_state", None)  # 共享持久化状态(save_app_settings落盘)
-                    if ps is not None: ps['toc_mode'] = toc["mode"]
+                    if sync and ps is not None: ps['toc_mode'] = toc["mode"]  # sync=False: 仅改显示不改记忆(开窗降级为收起)
 
                 # ----- 目录右键编辑: 添加(上方/下方/末尾)/修改(标题+文件下拉)/删除 写modified_files+独立撤销栈 -----
                 def _toc_text_files():
@@ -3310,13 +4195,9 @@ class ClassList:
                     pinned = {"on": True}
                     def _apply_top():
                         """固定态置顶(始终压在主窗之上); 取消固定则恢复普通层级"""
-                        try: popup.attributes("-topmost", bool(pinned["on"]))
-                        except tk.TclError: pass
+                        _float_pin_set(popup, pinned, "on", pinned["on"])
                     def _toggle_pin():
-                        pinned["on"] = not pinned["on"]
-                        pin.config(bg="#0078D4" if pinned["on"] else IMG_POP_BG,
-                                   fg="white" if pinned["on"] else "#555555")
-                        _apply_top()
+                        _float_pin_toggle(popup, pinned, "on", pin)
                     pin = tk.Button(brow, text="固定", relief="flat", bd=0, padx=4, pady=1,
                                     bg="#0078D4", fg="white", command=_toggle_pin)
                     tk.Button(brow, text="×", relief="flat", bd=0, padx=6, pady=1, bg=IMG_POP_BG,
@@ -3378,16 +4259,14 @@ class ClassList:
                 _update_colorblock()
 
                 def _restore_toc():
-                    """还原记忆的侧边栏模式(docked重建停靠 / float自动弹出浮窗)"""
-                    if toc["mode"] not in ("docked", "float"): return
-                    if not _load_toc():
-                        toc["mode"] = "collapsed"; _update_colorblock(); return
+                    """还原记忆的目录状态: 停靠态恢复停靠; 记忆为独立浮窗时打开默认收起(不自动弹窗)"""
                     if toc["mode"] == "docked":
+                        if not _load_toc():
+                            toc["mode"] = "collapsed"; _update_colorblock(); return
                         _build_dock(left); _dock_left()
-                    else:  # float: 走弹出流程(临时置docked供_pop_toc分支判定)
-                        toc["mode"] = "docked"; _pop_toc()
-                        return
-                    _update_colorblock()
+                        _update_colorblock()
+                    elif toc["mode"] == "float":  # 不改记忆: 下次仍知道曾是独立浮窗
+                        toc["mode"] = "collapsed"; _update_colorblock(sync=False)
                 # 不再延迟80ms: 目录/图片骨架在正文加载前先布局渲染
 
                 # 撤销/重做 (Tk Text undo栈; 载入时edit_reset清栈 故仅本文件内可撤销; 标签操作已包入undo分隔符为一组; 只读态下临时解锁)
@@ -3433,6 +4312,8 @@ class ClassList:
                     except Exception: pass
                     try: _toc_close_order()
                     except Exception: pass
+                    try: self._toc_float_wins[:] = [x for x in self._toc_float_wins if x.winfo_exists()]  # 清理随预览窗销毁的浮窗
+                    except Exception: self._toc_float_wins[:] = []
                     _commit_current()
                     # 清多窗上下文: 否则复用会指向已销毁窗口/词条刷新回调泄漏
                     self._preview_ctxs[:] = [c for c in self._preview_ctxs if c["win"] is not win]
@@ -3459,7 +4340,9 @@ class ClassList:
                     """后台计算染色区间: 短文本单线程 长文本线程池分块并行检索(带重叠区防跨行截断) 返回合并后区间"""
                     mw = getattr(self, 'workers_cfg', None)
                     if callable(mw): mw = mw()
-                    max_workers = int(mw) if mw else 4
+                    try: max_workers = int(mw)
+                    except (TypeError, ValueError):  # 'Auto'/空: 与解析阶段同口径(自适应2~8), 原int('Auto')直接抛异常致标色整个失败
+                        max_workers = max(2, min(os.cpu_count() or 2, 8))
                     length = len(content)
                     pt_tags = [(ct.pattern, self._color_tag_name(ct.color, ct.role or 'fg')) for ct in compiled]
                     if length < 3000 or max_workers <= 1:
@@ -3553,7 +4436,9 @@ class ClassList:
                         state["color_tags"] = tags
                         for tag, (color, role) in tags.items():
                             txt.tag_config(tag, **({'foreground': color} if role == 'fg' else {'background': color}))
-                        # 自定义标色tag重建后重新抬imgsel: 确保[-BG#B7B9FF]<img.*?>类整标签底色不盖住当前src浅黄
+                        # 标色tag重建后会压在m/cur之上(BG色整标签底盖住橙色当前匹配→序号变却看不见跳转), 先把搜索标黄/橙抬回标色之上
+                        txt.tag_raise("m"); txt.tag_raise("cur")
+                        # 再抬imgsrc/imgsel/sel: 当前src浅黄底与手动选区仍保持最上
                         _raise_img_tags()
                     compiled = state["color_compiled"]
                     if not compiled: return
@@ -3642,10 +4527,17 @@ class ClassList:
                             if n and ftree.exists(n) and ftree.item(n, "tags")[0] == fpath: ftree.selection_set(n); ftree.see(n)
                         try: _toc_sync_select()  # 目录树选中跟随当前html(切图/切文件/跳转后)
                         except Exception: pass
-                        if imgv.get("chapter_only") and not skip_chapter_preview:  # 章内普通切文件: 直接显示当前html首图 不再闪章首图
+                        if imgv.get("chapter_only") and not skip_chapter_preview:  # 章内普通切文件: 显示当前html首图 不再闪章首图
                             try:
                                 local_ents = _img_entries(content)
-                                _show_img_nojump(local_ents[0] if local_ents else None)
+                                if local_ents:  # 当前html自带图片: 显示其首图
+                                    _show_img_nojump(local_ents[0])
+                                else:
+                                    # 当前html无图(章节常是"正文html+独立插图页html"): 本章上次显示的那张若仍在本章内就继续显示,
+                                    # 不跳回章首(如上一页是第2张插图, 翻到下一页正文仍应停在第2张); 本章还没显示过才取章内首图
+                                    cur, cur_f = state.get("img_info"), state.get("img_info_file") or ""
+                                    if not (cur and cur_f and cur_f in _chapter_files()):
+                                        _show_img_nojump((_chapter_ents() or [None])[0])
                                 win.after(120, lambda: _auto_select_visible_html_first(fpath))
                             except Exception: pass
                         if after_load:
@@ -3694,7 +4586,7 @@ class ClassList:
                         if hid is not None:
                             try: win.after_cancel(hid)
                             except Exception: pass
-                        txt.tag_remove("m", "1.0", "end"); txt.tag_remove("cur", "1.0", "end")
+                        txt.tag_remove("m", "1.0", "end"); _clear_cur()
                         state.pop("keep_pos", None)  # 彻底清空查询:位置记忆一并作废
                         state.update({"last_q": None, "results": [], "by_file": {}, "search_index": -1, "painted": None, "scanned_files": set()})
                         return sl.config(text="0/0")
@@ -3718,16 +4610,9 @@ class ClassList:
                         try:
                             with zipfile.ZipFile(self.epub_path, "r") as z:
                                 nl = z.namelist()
-                                # 文件顺序改为跟随左侧文件树显示序(spine列表)
+                                # 文件顺序改为跟随左侧文件树显示序(spine列表; 走缓存避免每次新查询都递归走树)
                                 if not state["file_pos"]:
-                                    _order = []
-                                    def _walk(item):
-                                        for c in ftree.get_children(item):
-                                            p = ftree.item(c, "tags")[0]
-                                            if not p.endswith('/'):
-                                                _order.append(p)
-                                            _walk(c)  # 目录节点递归下钻
-                                    _walk("")
+                                    _order = list(_file_order())
                                     seen = set(_order)
                                     # 兜底: 运行期新增、建树后未出现的html文件 按名称排序追加到末尾
                                     _order += sorted(f for f in set(nl) | set(self.modified_files.keys())
@@ -3766,7 +4651,7 @@ class ClassList:
                         except Exception as e:
                             logger.error(f"正则搜索失败: {e}")
                             # 中间态正则(如[^未闭合)报错直接返回, 清除过期高亮并重置绘制状态
-                            txt.tag_remove("m", "1.0", "end"); txt.tag_remove("cur", "1.0", "end")
+                            txt.tag_remove("m", "1.0", "end"); _clear_cur()
                             state.update({"results": [], "by_file": {}, "search_index": -1, "painted": None, "scanned_files": set()})
                             return sl.config(text="Err")
                     
@@ -3786,7 +4671,7 @@ class ClassList:
                         state["search_index"] = -1
                     # 无匹配出口: 显式清掉cur橙标与m黄标(原只靠paint_m_async清m, cur从不清理致残留)
                     if not res:
-                        txt.tag_remove("cur", "1.0", "end"); txt.tag_remove("m", "1.0", "end")
+                        _clear_cur(); txt.tag_remove("m", "1.0", "end")
                         paint_m_async(content)
                         return sl.config(text="0/0")
                         
@@ -3813,28 +4698,64 @@ class ClassList:
                         # 定位模式:索引无效(未初始化/已越界)或未落在当前文件时,找当前文件的第一条结果(找不到就不跳)
                         state["search_index"] = next((i for i, (f, _) in enumerate(res) if f == state["current_file"]), -1)
                     if state["search_index"] < 0:  # 当前文件无匹配:显示总数但不强行跳走,同时清掉过期高亮
-                        txt.tag_remove("cur", "1.0", "end"); txt.tag_remove("m", "1.0", "end")
+                        _clear_cur(); txt.tag_remove("m", "1.0", "end")
                         paint_m_async(content)
                         return sl.config(text=f"-/{len(res)}")
                         
                     target_path, (gs, ge) = res[state["search_index"]]
                     # 非全局禁止跨文件跳转(结果域已限定当前文件,此分支双保险拦截残留跨文件条目)
                     if not global_search_var.get() and target_path != state["current_file"]:
-                        txt.tag_remove("cur", "1.0", "end"); txt.tag_remove("m", "1.0", "end")
+                        _clear_cur(); txt.tag_remove("m", "1.0", "end")
                         paint_m_async(content)
                         return sl.config(text=f"-/{len(res)}")
+                    hit, total = state["search_index"], len(res)
+                    def _mark_cur(path=target_path, gs=gs, ge=ge, hit=hit, total=total):
+                        """等正文分批补插完成后再按全文坐标标黄定位: 目标在第120行以后时提前see/标黄会被夹到末尾,
+                        表现为"序号变了但视口/橙标不动"(跨文件跳转且大文件必现)"""
+                        if state.get("current_file") != path: return  # 已切走: 过期回调
+                        if not (0 <= state["search_index"] < len(state["results"])): return
+                        if state["results"][state["search_index"]][0] != path: return  # 已导航到别的匹配: 过期回调
+                        content = state["html_cache"].get(path, "")
+                        # 仅清旧cur/curimg区间(非全文) 避免大文本tag_remove全文卡顿
+                        for _t in ("cur", "curimg"):
+                            _r = txt.tag_ranges(_t)
+                            if _r: txt.tag_remove(_t, _r[0], _r[-1])
+                        txt.tag_add("cur", (s_idx := to_tk_idx(gs, content)), to_tk_idx(ge, content))
+                        _sync_curimg_overlap()  # 当前匹配落在图片src上时叠混色, 防止imgsel浅黄吞掉橙标
+                        txt.see(s_idx)
+                        # 图片预览跟随: 命中落在img/img src内就显示那张图; 章内模式无命中图时按章内规则跟随
+                        # 这里只改面板状态不调_show_img_nojump, 避免它排的_auto_select_visible_html_first把视口拽回图片
+                        try:
+                            ents = _img_entries(content)
+                            hit_img = next((t for t in ents if t[0] <= gs < t[1] or t[3] <= gs < t[4]), None)
+                            def _panel_show(t, fp=path):
+                                if not t:
+                                    state.update(img_info=None, img_info_file=None, img_active=False); _img_repaint(); return
+                                src2 = t[2]; f2 = t[5] if len(t) > 5 else fp
+                                in_cur = f2 == state.get("current_file")
+                                state["img_info"] = (src2, _resolve_img_zip(src2, f2), t[0] if in_cur else -1)
+                                state["img_info_file"] = f2
+                                state["img_active"] = False  # 只跟随显示 不算主动选中(不弹独立预览窗)
+                                state["img_deleted"] = False; state["img_deleted_seq"] = ""
+                                _img_repaint()
+                            if hit_img:
+                                _panel_show(hit_img)
+                            elif imgv.get("chapter_only"):
+                                cur_i, cur_f = state.get("img_info"), state.get("img_info_file") or ""
+                                if not (cur_i and cur_f and cur_f in _chapter_files()):
+                                    _panel_show((_chapter_ents() or [None])[0])
+                        except Exception: pass
+                        paint_m_async(content)  # 黄底分批异步渲染
+                        sl.config(text=f"{state['search_index'] + 1}/{total}")
+                    def _mark_when_ready(n=0):
+                        if state.get("loading") and n < 50:  # 同文件仍在分批补插: 轮询等全文就绪
+                            win.after(40, lambda: _mark_when_ready(n + 1)); return
+                        _mark_cur()
                     if target_path != state["current_file"]:
-                        load_content_to_text(target_path)  # 跨文件跳转(仅↑↓全局导航时触发)
-                    # 文件改变后必须重新拉取最新上下文才能保证坐标正确
-                    content = state["html_cache"].get(state["current_file"], "")
-                    # 高亮并跳转到当前匹配项: 仅清旧cur区间(非全文) 避免大文本tag_remove全文卡顿
-                    _cr = txt.tag_ranges("cur")
-                    if _cr: txt.tag_remove("cur", _cr[0], _cr[-1])
-                    txt.tag_add("cur", (s_idx := to_tk_idx(gs, content)), to_tk_idx(ge, content))
-                    txt.see(s_idx)
-                    # 黄底分批异步渲染
-                    paint_m_async(content)
-                    sl.config(text=f"{state['search_index'] + 1}/{len(res)}")
+                        # skip_chapter_preview: 搜索跳转定位到匹配行, 不让章内图片首图自动选中把视口拽回图片处
+                        load_content_to_text(target_path, skip_chapter_preview=True, after_load=_mark_cur)
+                    else:
+                        _mark_when_ready()
 
                 # ===== 正则替换(替换模板沿用regex_manager的re.sub语法: \1 \g<name> 等) =====
                 def _replace_query():
@@ -4033,7 +4954,9 @@ class ClassList:
                         logger.warning(f"预览文件变更刷新失败: {ex}")
 
                 # 多预览窗上下文: 默认复用最近一个, 右键"打开新窗口"另建独立窗
-                ctx = {"win": win, "load": load_content_to_text, "refresh": _refresh_files, "on_terms_changed": on_terms_changed}
+                ctx = {"win": win, "load": load_content_to_text, "refresh": _refresh_files, "on_terms_changed": on_terms_changed,
+                       "open_img_float": _open_img_float_for,  # class文件树图片→浮窗(兼容入口)
+                       "reading_imgs": _reading_imgs, "img_nav": _img_nav, "img_state": state}  # 独立图片窗链接时联动用
                 self._preview_ctxs.append(ctx)
                 self._preview_on_terms_changed.append(on_terms_changed)
                 self.preview_window = win
@@ -4182,6 +5105,7 @@ class ClassList:
                    tags=(cur if (i==len(parts)-1 and not p.endswith('/')) else cur+"/",))}),
                    (i < len(parts)-1) and ftree.item(self.n_map[cur], open=True) # 直接赋值True 列表全部展开
                   ) for i in range(len(parts) - (1 if p.endswith('/') else 0))]) for p in nl ]
+                self._invalidate_file_order()  # 建树完成: 全序缓存从本次新树重算
                 yield
 
                 css_files = [f for f in nl if f.endswith('.css')]
@@ -4242,6 +5166,15 @@ class ClassList:
                 except StopIteration: paint_class_color() # 解析完成 全量标色
                 except Exception: logger.exception("class_list run_step 发生异常")
         run_step()
+
+        # 记忆为停靠态时: 等文件树建出条目(含spine首个html)后再贴靠, 避免开不了预览而误清状态
+        def _apply_dock_on_open(n=0):
+            if not _dock["on"] or _dock["win"] is not None: return
+            first = _first_spine_file()
+            if first and first not in self.n_map and n < 60:
+                cw.after(100, lambda: _apply_dock_on_open(n + 1)); return
+            _set_dock(True)
+        cw.after(300, _apply_dock_on_open)
 
         # 显示样式详情+实例
         def show_details(event=None):
