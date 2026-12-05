@@ -223,6 +223,8 @@ class ClassList:
         self.modified_files = {}
         # 跨预览窗复用: 压缩位图缓存/已预热集/原始尺寸 随ClassList实例存活; 预览窗仍每次新建关闭即销毁
         self._ppm_cache = OrderedDict()
+        self._ppm_failed = {}  # 解码失败负缓存 key→原因: 缺失/损坏图片不反复后台重试, 同时供预览画布显示具体原因
+        self._ppm_warned = set()  # 已告警过的zip路径: 同一张图的多个解码规格只打一条warning
         self._ppm_pending = set()
         self._ppm_waiters = {}
         self._ppm_done = []  # 后台解码完成待UI线程执行的重绘回调 (禁止后台直接触Tk)
@@ -265,7 +267,7 @@ class ClassList:
                     ClassList._IMG_EXTRACT_DONE.add(td)
                     atexit.register(lambda d=td: shutil.rmtree(d, ignore_errors=True))
                 except Exception as ex:
-                    logger.warning(f"图片解压失败: {ex}")
+                    logger.warning(f"图片批量解压失败: {self.epub_path} - {ex}")
         return td
 
     def _epub_cache_sig(self):
@@ -2167,7 +2169,7 @@ class ClassList:
                     out = []
                     for tm in re.finditer(r'<(?:img|image)\b[^>]*>', content, re.I):
                         sm = re.search(r'(?:\bsrc|xlink:href)\s*=\s*["\']([^"\']+)["\']', tm.group(0), re.I)
-                        if sm:
+                        if sm and sm.group(1).strip():  # 空src不是有效图片: 不纳入自动预览/翻图清单
                             out.append((tm.start(), tm.end(), sm.group(1), tm.start() + sm.start(1), tm.start() + sm.end(1)))
                     _img_entries_cache["text"] = content
                     _img_entries_cache["ents"] = out
@@ -2186,7 +2188,7 @@ class ClassList:
                     seg = content[s[0]:s[1]]
                     if seg.lstrip().startswith('</'): return None  # 闭标签无src
                     m = re.search(r'(?:\bsrc|xlink:href)\s*=\s*["\']([^"\']+)["\']', seg, re.I)
-                    return (m.group(1), _resolve_img_zip(m.group(1)), s[0]) if m else None
+                    return (m.group(1), _resolve_img_zip(m.group(1)), s[0]) if m and m.group(1).strip() else None
 
                 def _mark_all_imgsrc():
                     """全部img/image标签的src属性值常驻下划线(imgsrc) 正文载入后调用一次"""
@@ -2240,10 +2242,14 @@ class ClassList:
                 def _img_local_extracted(zp, td):
                     try:
                         local = td / Path(zp).name
-                        if self.modified_files.get(zp): local.write_bytes(self.modified_files[zp])  # 内存改动覆盖落盘版
+                        if self.modified_files.get(zp):
+                            local.write_bytes(self.modified_files[zp])  # 内存改动覆盖落盘版
+                            with self._ppm_lock:  # 图片内容被改写: 清掉该图失败记录 允许重新解码并重新告警
+                                for k in [k for k in self._ppm_failed if k[0] == zp]: self._ppm_failed.pop(k, None)
+                                self._ppm_warned.discard(zp)
                         return local if local.exists() else None
                     except Exception as ex:
-                        logger.warning(f"图片解压失败: {ex}")
+                        logger.warning(f"图片解压失败: {zp} - {ex}")
                         return None
 
                 # ===== 图片解码(方案B): 复用image_converter.exe新增imgd子命令 输出二进制PPM(P6)到stdout =====
@@ -2269,28 +2275,54 @@ class ClassList:
                     rgb = zlib.decompress(blob[8:])
                     return b"P6\n%d %d\n255\n" % (w, h) + rgb
 
+                def _ppm_mark_failed(key, failed=True, reason="图片解码失败"):
+                    """记录/清除失败原因; 同一zip路径只告警一次(不同规格不刷屏), 原因供画布提示"""
+                    with self._ppm_lock:
+                        if not failed:
+                            self._ppm_failed.pop(key, None); return
+                        self._ppm_failed[key] = reason
+                        need_log = key[0] not in self._ppm_warned
+                        if need_log: self._ppm_warned.add(key[0])
+                    if need_log: logger.warning(f"图片解码失败: {key[0]} - {reason}")
+
+                def _ppm_fail_reason(zp, spec):
+                    """取该图该规格的失败原因(空串=未失败); 供预览画布显示具体原因"""
+                    with self._ppm_lock:
+                        return self._ppm_failed.get((zp, spec), "")
+
                 def _get_ppm(zp, spec, low=False):
                     """imgd子命令解码本地图片→P6字节 spec="0"原尺寸/"N"最长边/"WxH"盒式适配(等比缩小仅缩不放)
                     low=True: 预热调用 降子进程优先级(BELOW_NORMAL)给UI现场解码让路
                     ppm_cache 64MB字节上限 失败None; 背景色取画布深色#1E1E1E(透明像素合成 避免深底白框)"""
                     key = (zp, spec)
                     if key in ppm_cache:
-                        ppm_cache.move_to_end(key); return _ppm_unpack(ppm_cache[key])
+                        ppm_cache.move_to_end(key); _ppm_mark_failed(key, False); return _ppm_unpack(ppm_cache[key])
+                    with self._ppm_lock:
+                        if key in self._ppm_failed: return None  # 已知缺失/损坏: 不再重复起子进程/刷日志
+                    if not _IMG_EXE.exists():
+                        _ppm_mark_failed(key, reason=f"解码程序不存在: {_IMG_EXE}"); return None
                     local = _img_local(zp)
-                    if local is None: return None
+                    if local is None:
+                        _ppm_mark_failed(key, reason="图片文件不存在或解压失败"); return None
+                    if local.is_dir():
+                        _ppm_mark_failed(key, reason=f"图片路径是目录: {local}"); return None
                     try:
                         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
                         if low and os.name == "nt": flags |= 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
                         r = subprocess.run([str(_IMG_EXE), "imgd", str(local), str(spec), "1E1E1E"],
                                            capture_output=True, timeout=30, creationflags=flags)
                     except Exception as ex:
-                        logger.warning(f"imgd调用失败: {zp} {ex}"); return None
-                    if r.returncode != 0 or not r.stdout.startswith(b'P6'): return None
+                        _ppm_mark_failed(key, reason=f"imgd调用异常: {ex}"); return None
+                    if r.returncode != 0 or not r.stdout.startswith(b'P6'):
+                        err = (r.stderr or b'').decode('utf-8', 'replace').strip()
+                        _ppm_mark_failed(key, reason=f"imgd返回错误 rc={r.returncode}: {err[:160] or '无错误输出'}")
+                        return None
                     try:  # imgd在stderr输出原始分辨率(缩放前) 供按钮行显示
                         if m := re.search(r"imgd-orig (\d+)x(\d+)", r.stderr.decode("ascii", "ignore")):
                             imgv["img_dims"][zp] = (int(m.group(1)), int(m.group(2)))
                     except Exception: pass
                     ppm_cache[key] = _ppm_pack(r.stdout)  # 缓存zlib压缩位图(照片1.5-2x/插画3-5x) 内存占用大幅降低
+                    _ppm_mark_failed(key, False)
                     try:  # 字节总量上限128MB(压缩后实际可容~2倍图量); 逐出优先"0"原尺寸条目(大) 保住盒式小条目
                         total = sum(len(v) for v in ppm_cache.values())
                         while total > 128 * 1024 * 1024 and ppm_cache:
@@ -2310,14 +2342,14 @@ class ClassList:
                     """缓存未命中时后台解码(不阻塞开窗/切图); 同一(zp,spec)只解一次 完成后回UI线程重绘"""
                     key = (zp, spec)
                     with self._ppm_lock:
-                        if key in ppm_cache or key in self._ppm_pending: return
+                        if key in ppm_cache or key in self._ppm_pending or key in self._ppm_failed: return
                         self._ppm_pending.add(key)
                         self._ppm_waiters.setdefault(key, []).append((win, done))
                     def _task():
                         try:
                             _get_ppm(zp, spec)
                         except Exception as ex:
-                            logger.warning(f"后台解码失败: {zp} {ex}")
+                            _ppm_mark_failed(key, reason=f"后台解码异常: {ex}")
                         finally:
                             with self._ppm_lock:
                                 self._ppm_pending.discard(key)
@@ -2328,18 +2360,20 @@ class ClassList:
 
                 def _drain_ppm_done():
                     """UI线程轮询后台解码完成队列: 立即重绘+150ms补绘(宿主可能尚未布局完成)"""
-                    try:
-                        with self._ppm_lock:
-                            done_items = self._ppm_done[:]
-                            self._ppm_done.clear()
-                        for w, cb in done_items:
+                    with self._ppm_lock:
+                        done_items = self._ppm_done[:]
+                        self._ppm_done.clear()
+                    for w, cb in done_items:
+                        try:
                             if w.winfo_exists():
                                 cb()
                                 w.after(150, cb)  # 延迟补绘: 回调时画布未布局则尺寸守卫跳过
-                    except tk.TclError: pass
+                        except Exception as ex:
+                            logger.warning(f"图片解码完成回调失败: {ex}")
                     try:
                         if win.winfo_exists(): win.after(80, _drain_ppm_done)
-                    except tk.TclError: pass
+                    except Exception as ex:
+                        logger.debug(f"图片解码轮询结束: {ex}")
 
                 def _img_photo(zp, mode):
                     """(zp, mode)取PhotoImage: mode="full"(100%原尺寸)/"p<W>x<H>"(盒式等比适配到WxH内 不放大)
@@ -2349,19 +2383,25 @@ class ClassList:
                         photos.move_to_end(key); return photos[key]
                     spec = _ppm_spec(mode)
                     if (zp, spec) not in ppm_cache:
-                        _request_ppm(zp, spec, _img_repaint)
-                        return None  # 单图后台解码中: 宿主留空 完成后重绘
+                        with self._ppm_lock:
+                            failed = (zp, spec) in self._ppm_failed
+                        if not failed: _request_ppm(zp, spec, _img_repaint)
+                        return None  # 单图后台解码中/已确认失败: 宿主留空 完成后重绘(失败不再重试)
                     local = _img_local_cached(zp) or _img_local(zp)
                     if local is None: return None
                     ph = None
                     if mode == "full" and local.suffix.lower() in _IMG_NATIVE:
                         try: ph = tk.PhotoImage(master=win, file=str(local))
-                        except Exception: ph = None
+                        except Exception as ex:
+                            logger.debug(f"原生图片加载失败，改用imgd结果: {zp} - {ex}")
+                            ph = None
                     if ph is None:
                         data = _get_ppm(zp, spec)  # 命中缓存
                         if data is None: return None
                         try: ph = tk.PhotoImage(master=win, data=data)  # 原始P6字节可被Tk photo自动识别 base64串反而识别失败
-                        except Exception: return None
+                        except Exception as ex:
+                            _ppm_mark_failed((zp, spec), reason=f"Tk图片构造失败: {ex}")
+                            return None
                     photos[key] = ph
                     while len(photos) > 32: photos.popitem(last=False)  # 每张图占面板box/浮窗box/full共3条 32≈10张来回不重建
                     return ph
@@ -2672,7 +2712,9 @@ class ClassList:
                     if ph is None:
                         cv.config(scrollregion=(0, 0, cw, ch))
                         if not _ppm_pending(info_c[1], _ppm_spec(spec)):  # 后台解码中保持空画布 不闪"失败"也不画小图
-                            cv.create_text(cw // 2, ch // 2, text="图片解码失败", fill="#999999")
+                            reason = _ppm_fail_reason(info_c[1], _ppm_spec(spec))
+                            msg = f"图片解码失败：{reason[:72]}" if reason else "图片解码失败"
+                            cv.create_text(cw // 2, ch // 2, text=msg, fill="#999999")
                         return None
                     cv._photo = ph  # 画布持有引用(防LRU淘汰后显示空白)
                     iw, ih = ph.width(), ph.height()
