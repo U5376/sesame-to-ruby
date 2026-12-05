@@ -125,6 +125,71 @@ class ClassList:
     _IMG_EXTRACT_LOCK = threading.Lock()  # 进程级: 多个ClassList实例共用同一解压目录时只做一次全量解压
     _IMG_EXTRACT_DONE = set()  # 进程内完成集合 替代.full_extracted标记文件
 
+    @staticmethod
+    def _copy_ppm_to_clipboard(ppm):
+        """把P6(PPM)位图写入Windows剪贴板(CF_DIB 32bpp BGRA), 返回(ok, 提示)
+        不依赖Pillow/win32clipboard: 仅ctypes调user32/kernel32; 非Windows直接返回失败"""
+        if os.name != "nt":
+            return False, "当前系统不支持复制图片"
+        try:
+            import ctypes
+            from ctypes import wintypes
+            parts = ppm.split(b"\n", 3)
+            if len(parts) < 4 or not parts[0].startswith(b"P6"):
+                return False, "图片数据无效"
+            w, h = map(int, parts[1].split())
+            rgb = parts[3]
+            if w <= 0 or h <= 0 or len(rgb) < w * h * 3:
+                return False, "图片数据不完整"
+            stride = w * 4
+            size = 40 + stride * h
+            # BITMAPINFOHEADER: 32bpp BI_RGB, 自下而上扫描行
+            hdr = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 32, 0, stride * h, 0, 0, 0, 0)
+            buf = bytearray(hdr)
+            src = memoryview(rgb)[:w * h * 3]
+            opaque = b"\xff" * w
+            for y in range(h - 1, -1, -1):
+                row = src[y * w * 3:(y + 1) * w * 3]
+                out = bytearray(stride)
+                out[0::4] = row[2::3]  # R→B
+                out[1::4] = row[1::3]
+                out[2::4] = row[0::3]  # B→R
+                out[3::4] = opaque
+                buf += out
+            u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+            u32.OpenClipboard.argtypes = (wintypes.HWND,); u32.OpenClipboard.restype = wintypes.BOOL
+            u32.EmptyClipboard.argtypes = (); u32.EmptyClipboard.restype = wintypes.BOOL
+            u32.CloseClipboard.argtypes = (); u32.CloseClipboard.restype = wintypes.BOOL
+            u32.SetClipboardData.argtypes = (wintypes.UINT, wintypes.HANDLE); u32.SetClipboardData.restype = wintypes.HANDLE
+            k32.GlobalAlloc.argtypes = (wintypes.UINT, ctypes.c_size_t); k32.GlobalAlloc.restype = wintypes.HANDLE
+            k32.GlobalLock.argtypes = (wintypes.HANDLE,); k32.GlobalLock.restype = ctypes.c_void_p
+            k32.GlobalUnlock.argtypes = (wintypes.HANDLE,); k32.GlobalUnlock.restype = wintypes.BOOL
+            k32.GlobalFree.argtypes = (wintypes.HANDLE,); k32.GlobalFree.restype = wintypes.HANDLE
+            if not u32.OpenClipboard(None):
+                return False, "无法打开剪贴板(可能被其他程序占用)"
+            try:
+                u32.EmptyClipboard()
+                hmem = k32.GlobalAlloc(0x0002, size)  # GMEM_MOVEABLE
+                if not hmem:
+                    return False, "剪贴板内存不足"
+                ptr = k32.GlobalLock(hmem)
+                if not ptr:
+                    k32.GlobalFree(hmem); return False, "剪贴板内存锁定失败"
+                try:
+                    ctypes.memmove(ptr, bytes(buf), size)
+                finally:
+                    k32.GlobalUnlock(hmem)
+                # SetClipboardData成功后内存归系统所有, 不能GlobalFree
+                if not u32.SetClipboardData(8, hmem):  # CF_DIB
+                    k32.GlobalFree(hmem)
+                    return False, "写入剪贴板失败"
+            finally:
+                u32.CloseClipboard()
+            return True, f"{w}x{h}"
+        except Exception as e:
+            logger.warning(f"复制图片到剪贴板失败: {e}")
+            return False, str(e)
+
     def __init__(self, root, epub_path, get_temp, set_temp, append_temp, workers_cfg='Auto', win_size=None, text_search_terms=None, style_filter_terms=None, config_file=None, text_search_history=None, style_filter_history=None, tag_menu_terms=None, replace_history=None, search_state=None):
         self.root, self.epub_path = root, epub_path
         self.get_temp_style_content, self.set_temp_style_content, self.append_temp_style_content = get_temp, set_temp, append_temp
@@ -1366,7 +1431,7 @@ class ClassList:
                 # 左侧目录侧边栏(可折叠/弹出浮窗 停靠时完全贴合左侧仅分割线) 与正文的水平分割容器
                 # body先于搜索行pack: 侧边栏占左侧全高(从顶部标题行开始) 搜索/替换行只覆盖右侧正文区
                 body = ttk.Frame(win)
-                # 经典PanedWindow: 分割线可见可拖(vista主题下ttk sash完全不可见难以发现可拖拽)
+                # 经典PanedWindow: 恢复原始2px浅灰sash(原生可拖); 上方搜索行段另用覆盖条遮住 → 不通高
                 pw = tk.PanedWindow(body, orient="horizontal", sashwidth=2, sashrelief="flat", bg="#B0B0B0", bd=0)
                 pw.pack(fill="both", expand=True)
                 left = ttk.Frame(pw, width=260); right = ttk.Frame(pw)
@@ -1429,12 +1494,33 @@ class ClassList:
                 ttk.Checkbutton(sf, text="替换", variable=replace_mode_var, command=toggle_replace).pack(side="left", padx=5)
                 if replace_mode_var.get(): rf2.pack(side="top", fill="x", padx=2, pady=(0, 2))  # 记忆为替换模式时初始展开
                 # wrap="word"渲染颜色多起来会造成卡顿 改为wrap="char"减轻渲染压力
-                txt = tk.Text(right, font=('Consolas', 10), wrap="char", undo=True, autoseparators=True)
+                # borderwidth=0: 去掉Text自带sunken边框(否则和1px分割线并排成双竖线)
+                txt = tk.Text(right, font=('Consolas', 10), wrap="char", undo=True, autoseparators=True,
+                              borderwidth=0, relief="flat")
                 sv = ttk.Scrollbar(right, command=txt.yview); txt.config(yscrollcommand=sv.set)
                 [f.pack(side=s, fill=y, expand=e) for f,s,y,e in [(sv,"right","y",0), (txt,"bottom","both",1)]]  # txt底部填充: 搜索/替换行之上 sv右侧
                 [txt.tag_config(k, background=v) for k,v in [("m", "yellow"), ("cur", "orange")]]
                 # sel(系统选中)提至最高优先级，避免选中标黄文本会难以辨别文字(白字黄底)
                 txt.tag_raise("sel")
+                # 2px浅灰sash保留原生可拖; 搜索行那一段用面板色覆盖 → 分割线从正文顶部开始, 不通高
+                sash_cover = tk.Frame(body, width=2, bg=_pane_bg, bd=0, highlightthickness=0)
+                def _place_sash_cover(_e=None):
+                    try:
+                        if not (pw.winfo_exists() and sash_cover.winfo_exists() and txt.winfo_exists()): return
+                        panes = [str(p) for p in pw.panes()]
+                        if len(panes) < 2 or str(left) not in panes or not txt.winfo_ismapped():
+                            sash_cover.place_forget(); return
+                        x = pw.sash_coord(0)[0]
+                        y = txt.winfo_rooty() - pw.winfo_rooty()
+                        if x < 0 or y <= 0: return  # 尚未布局: 等下次Configure
+                        sash_cover.place(in_=pw, x=x, y=0, width=2, height=y)
+                        sash_cover.lift()
+                    except (tk.TclError, ValueError): pass
+                for _w in (pw, right, txt, body, win):
+                    _w.bind("<Configure>", _place_sash_cover, add="+")
+                pw.bind("<B1-Motion>", _place_sash_cover, add="+")
+                pw.bind("<ButtonRelease-1>", _place_sash_cover, add="+")
+                win.after_idle(_place_sash_cover)
                 # ===== 双击: 命中标签→弹窗修改 / 命中空白→切换编辑态(仅方向键移光标) =====
                 # 左键命中标签→高亮开闭配对(标出闭合 不滚动) 双击标签→快速菜单(换种/删标签/删整块) 右键→同菜单
                 # 方向键: 浏览态(默认)→切文件/导航结果(原逻辑) 编辑态(空白双击)→移动光标; 正文始终可编辑/可复制; Ctrl+Z/Y 撤销重做
@@ -2908,12 +2994,14 @@ class ClassList:
                     """侧边栏停靠至最左(经典PanedWindow用add(before=right); minsize保证首次停靠不被缩成~1px)
                     恢复记忆宽度: pack_propagate(False)锁定请求尺寸=分割线初始位置 拖拽由panedwindow直接缩放"""
                     panes = [str(p) for p in pw.panes()]
-                    if panes and panes[0] == str(left): return
+                    if panes and panes[0] == str(left):
+                        pw.after_idle(_place_sash_cover); return
                     if str(left) in panes: pw.forget(left)
                     stored = int(self.win_size._states.get('toc_sash_h') or 0)  # 大小记忆随[WinSize]段自动落盘
                     if stored >= 240: left.config(width=stored)
                     left.pack_propagate(False)
                     pw.add(left, before=right, stretch="never", minsize=240)
+                    pw.after_idle(_place_sash_cover)
 
                 def _save_sash_pos():
                     """记忆侧边栏宽度(拖动分割线/折叠/关窗时触发 存win_size._states随[WinSize]段落盘)"""
@@ -2992,6 +3080,39 @@ class ClassList:
                     fw.bind("<space>", _on_space)
                     canvas.bind("<Double-Button-1>", lambda e: (_img_cycle(ctx), "break")[1])  # 双击画布同样切换(拖动不会触发双击)
                     fw.bind("<Left>", lambda e: (_float_nav(ctx, True), "break")[1]); fw.bind("<Right>", lambda e: (_float_nav(ctx, False), "break")[1])  # 键盘前后翻图(浮窗走独立/链接逻辑) break统一返回防冒泡
+                    def _on_copy_img(_e=None):
+                        """Ctrl+C复制当前图: 跟随显示模式(适配=画布内等比图, 100%=原尺寸), 写入CF_DIB供其他程序粘贴"""
+                        info = ctx.get("finfo")
+                        if not (info and len(info) > 1):
+                            messagebox.showwarning("复制图片", "当前没有可复制的图片", parent=fw); return "break"
+                        cw_, ch_ = canvas.winfo_width(), canvas.winfo_height()
+                        spec = "0" if ctx.get("mode", "fitwin") == "full" else f"{cw_}x{ch_}"
+
+                        def _put(data):
+                            ok, msg = self._copy_ppm_to_clipboard(data)
+                            if not ok:
+                                messagebox.showwarning("复制图片", msg, parent=fw); return
+                            suffix = f"  [已复制 {msg}]"
+                            fw.title(fw.title() + suffix)  # 瞬时标题反馈, 与普通Ctrl+C静默复制一致
+                            fw.after(1200, lambda: fw.title(fw.title().replace(suffix, "")) if fw.winfo_exists() else None)
+
+                        data = _get_ppm(info[1], spec)
+                        if data is not None:
+                            _put(data)
+                        elif _ppm_pending(info[1], spec):  # 后台解码中: 等缓存落地再取, 不重复起子进程
+                            def _retry(n=0):
+                                if not fw.winfo_exists(): return
+                                d = _get_ppm(info[1], spec)
+                                if d is not None: _put(d)
+                                elif n < 3: fw.after(150, lambda: _retry(n + 1))
+                                else: messagebox.showwarning("复制图片", "图片解码中，请稍后再试", parent=fw)
+                            fw.after(150, _retry)
+                        else:
+                            messagebox.showwarning("复制图片", "图片解码失败，无法复制", parent=fw)
+                        return "break"
+                    for _seq in ("<Control-c>", "<Control-C>"):
+                        canvas.bind(_seq, _on_copy_img)
+                        fw.bind(_seq, _on_copy_img)  # 焦点在按钮行时也能复制
                     def _on_rc_f(_e):  # 拖动窗体不实时重绘 停止变化150ms后才按新尺寸重适配(与面板画布同款防抖)
                         # 仅位置移动(宽高未变)不重绘: 100%平移视图不被重置回左上
                         w, h = canvas.winfo_width(), canvas.winfo_height()
@@ -3658,6 +3779,7 @@ class ClassList:
                         if toc.get("frame"): toc["frame"].destroy(); toc["frame"] = None; toc["tree"] = None
                         _save_sash_pos()
                         if str(left) in [str(p) for p in pw.panes()]: pw.forget(left)  # 未托管时跳过(状态还原路径) Tcl_Obj须转str比较
+                        pw.after_idle(_place_sash_cover)  # 目录弹出: sash覆盖条随之隐藏
                         toc["mode"] = "float"; toc["float_hidden"] = False
                         tfw = tk.Toplevel(win)
                         try: tfw.transient(win)  # 始终置于预览窗之上(避免被预览窗覆盖)
@@ -3697,6 +3819,7 @@ class ClassList:
                     _toc_close_order()
                     if toc["mode"] == "docked":
                         _save_sash_pos(); pw.forget(left); toc["mode"] = "collapsed"
+                        pw.after_idle(_place_sash_cover)  # 目录折叠: sash覆盖条随之隐藏
                     else:
                         if not toc["meta"] and not _load_toc():
                             return messagebox.showwarning("警告", "未找到目录条目")
