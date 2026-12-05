@@ -149,9 +149,11 @@ def mp_post_process_images(soup):
     for img in soup.find_all('img'):
         if 'gaiji' in img.get('class', []): continue
         parent = img.parent
+        # 快照遍历时外层可能已被替换: 父节点已脱离文档树就跳过 避免replace_with抛"not part of a tree"
+        if parent is None or parent.parent is None: continue
         if parent.name in ('div', 'p'): # 仅当父标签是div或p时才考虑规格化，且排除span标签跟class=gaiji的标签
             if all(
-                c == img or
+                c is img or  # 必须身份比较: bs4的Tag.__eq__按HTML串比较, 3个相同img标签分在一个P标签内会被误判成同一个
                 (getattr(c, 'name', None) == 'br') or
                 (isinstance(c, str) and not c.strip())
                 for c in parent.contents
@@ -161,9 +163,11 @@ def mp_post_process_images(soup):
                 new_div = soup.new_tag('div', attrs={'class': 'illus duokan-image-single'})
                 img.extract()
                 new_div.append(img)
-                parent.replace_with(new_div)
+                if parent.parent is not None: parent.replace_with(new_div)
     # 处理 svg 和 ops:switch
     for tag in soup.find_all(['svg', 'ops:switch']):
+        if tag.parent is None: continue
+        if tag.name == 'svg' and tag.find_parent(lambda t: getattr(t, 'name', None) == 'ops:switch'): continue
         if tag.name == 'svg' or (tag.name == 'ops:switch' and tag.find('svg')):
             image_tag = tag.find('image')
             if image_tag:
