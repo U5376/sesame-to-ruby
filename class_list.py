@@ -120,10 +120,47 @@ def _win_set_owner(win, owner, topmost=False):
 _IMG_CONV_EXE = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent))) / "image_converter.exe"
 
 
+class _ImgCache:
+    """同一EPUB跨ClassList实例共享的图片解码缓存(PhotoImage仍每窗独立, 这里只存Tk无关字节)"""
+    __slots__ = ('ppm', 'failed', 'warned', 'warm', 'dims', 'lock', 'stamp')
+
+    def __init__(self, stamp):
+        self.ppm = OrderedDict()
+        self.failed = {}
+        self.warned = set()
+        self.warm = set()
+        self.dims = {}
+        self.lock = threading.RLock()
+        self.stamp = stamp
+
+
 class ClassList:
     ColorTerm = namedtuple('ColorTerm', 'color pattern raw name_only role exclude', defaults=(False, None, False))
     _IMG_EXTRACT_LOCK = threading.Lock()  # 进程级: 多个ClassList实例共用同一解压目录时只做一次全量解压
     _IMG_EXTRACT_DONE = set()  # 进程内完成集合 替代.full_extracted标记文件
+    _IMG_CACHES = {}  # epub绝对路径 -> _ImgCache
+    _IMG_CACHES_LOCK = threading.Lock()
+    _IMG_CACHES_MAX = 4  # 最多保留4本EPUB的缓存 防无限增长
+
+    @staticmethod
+    def _get_img_cache(epub_path):
+        """取该EPUB的进程级缓存; realpath+normcase去重, mtime_ns+size变化自动换新缓存"""
+        key = os.path.normcase(os.path.realpath(str(epub_path)))
+        try:
+            st = os.stat(key)
+            stamp = (getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)), st.st_size)
+        except Exception:
+            stamp = (0, 0)
+        with ClassList._IMG_CACHES_LOCK:
+            cache = ClassList._IMG_CACHES.get(key)
+            if cache is None or cache.stamp != stamp:
+                cache = _ImgCache(stamp)
+                ClassList._IMG_CACHES[key] = cache
+                while len(ClassList._IMG_CACHES) > ClassList._IMG_CACHES_MAX:
+                    old = next((k for k in ClassList._IMG_CACHES if k != key), None)
+                    if old is None: break
+                    ClassList._IMG_CACHES.pop(old, None)
+            return cache
 
     @staticmethod
     def _copy_ppm_to_clipboard(ppm):
@@ -221,18 +258,20 @@ class ClassList:
         self._after_ids = []
         self._running = True
         self.modified_files = {}
-        # 跨预览窗复用: 压缩位图缓存/已预热集/原始尺寸 随ClassList实例存活; 预览窗仍每次新建关闭即销毁
-        self._ppm_cache = OrderedDict()
-        self._ppm_failed = {}  # 解码失败负缓存 key→原因: 缺失/损坏图片不反复后台重试, 同时供预览画布显示具体原因
-        self._ppm_warned = set()  # 已告警过的zip路径: 同一张图的多个解码规格只打一条warning
+        # 图片解码缓存按EPUB进程级共享: 重开class列表直接命中; PhotoImage仍每窗独立
+        self._img_cache = ClassList._get_img_cache(self.epub_path)
+        self._ppm_cache = self._img_cache.ppm
+        self._ppm_failed = self._img_cache.failed  # 失败负缓存 key→原因: 重开也不反复重试/刷日志
+        self._ppm_warned = self._img_cache.warned
         self._ppm_pending = set()
         self._ppm_waiters = {}
         self._ppm_done = []  # 后台解码完成待UI线程执行的重绘回调 (禁止后台直接触Tk)
-        self._ppm_lock = threading.Lock()
+        self._ppm_lock = self._img_cache.lock  # 共享缓存锁; pending/waiters仍本实例私有
         self._decode_pool = ThreadPoolExecutor(max_workers=2)  # 首图/切图按需解码 与批量预热池分离
-        self._img_warm_shared = set()
-        self._warm_specs_shared = set()
-        self._img_dims_shared = {}
+        self._warm_pool = ThreadPoolExecutor(max_workers=max(2, min(8, (os.cpu_count() or 4) - 1)))  # 全实例共享: 预览窗反复开关不再各自泄漏线程
+        self._img_warm_shared = self._img_cache.warm
+        self._warm_specs_shared = set()  # 预热规格按窗建: 上次关窗中断的预热不会被误判已完成
+        self._img_dims_shared = self._img_cache.dims
         self._img_mode_mem = "fitwin"  # 图片浮窗 适配窗口/100% 显示模式记忆(仅内存 不写配置 重启回默认)
         self._meta_cache = {}  # OPF/spine/封面/阅读序等只读元数据缓存 由_epub_cache_sig自动失效
         self._dragging = False # 拖入拖出 互斥锁
@@ -313,6 +352,8 @@ class ClassList:
     # 下拉列表中分隔固定词条与临时(历史)词条的横线 选中时会被识别并跳过
     _SEP_LINE = "─" * 24
 
+    # 词条与替换串分隔符: ~>在正则里均为普通字符, 正文里极少自然出现; 不用[]避免字符类歧义
+    _TERM_REPL_SEP = '~>'
     # 合法色号: #RGB / #RRGGBB 十六进制
     _HEX_COLOR_RE = r'#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})'
     # 默认 opacity 灰字颜色词条(无[ClassListState]段时注入) 复用既有 opacity 匹配正则
@@ -328,10 +369,24 @@ class ClassList:
         return "color_" + (role or '') + color.lstrip('#')
 
     @staticmethod
+    def _split_term_repl(term):
+        """词条 → (搜索正则, 替换串): 仅首个~>分隔, 无~>或替换为空时替换串返回空"""
+        text = term or ''
+        q, sep, r = text.partition(ClassList._TERM_REPL_SEP)
+        return (q, r) if sep else (text, '')
+
+    @staticmethod
+    def _join_term_repl(q, r):
+        """搜索正则+替换串 → 存储词条: 替换为空时不写分隔符(兼容旧配置)"""
+        q, r = q or '', r or ''
+        return q + (ClassList._TERM_REPL_SEP + r if r else '')
+
+    @staticmethod
     def _parse_color_term(term_text, default_color="#7E7A7A"):
         """解析[-fg/bg@色号]正则 词条: -纯标色不入下拉 fg前景/bg背景(缺省按上下文) @仅匹配类名
         [色号]须为合法#hex或[@](名匹配默认色) 否则视为普通正则(如字符类[0-9])返回None
         空格规则: 色号前行首空白视为缩进; ]后直接进入正则本体(空格有效 不吞分隔)"""
+        term_text = ClassList._split_term_repl(term_text)[0]  # 替换串不参与色号/正则解析
         m = re.match(r'^\s*(?:\[(-)?(fg|bg)?(@?)([^\]]*)\])?(.*)$', term_text, re.IGNORECASE)
         if not m or not m[5]: return None
         exclude, role, name_only, color_raw, rule = m.groups()
@@ -381,11 +436,12 @@ class ClassList:
     def _dropdown_term(term):
         """下拉显示用: 去掉[色号]前缀仅留正则; 纯标色词条(色号前带-)返回None不入下拉
         (不strip词条本体 保留正则首尾空格; 色号前行首空白视为缩进)"""
-        if not term.strip().startswith('['): return term  # 非色号词条原样返回
-        ct = ClassList._parse_color_term(term)
+        q, r = ClassList._split_term_repl(term)
+        if not q.strip().startswith('['): return term  # 非色号词条原样返回(保留下拉里的~>替换串)
+        ct = ClassList._parse_color_term(q)
         if ct is None: return term  # 非色号词条(如正则字符类[0-9]) 原样返回
         if ct.exclude: return None  # 纯标色 不入下拉
-        return ct.raw  # 去色号前缀仅留正则
+        return ClassList._join_term_repl(ct.raw, r)  # 去色号前缀但保留~>替换串
 
     def _combo_values(self, fixed_terms, history):
         """下拉词条: 自定义词条(去色号前缀,排除纯标色) + 分隔横线 + 历史(新的在上 内部按旧→新存 显示时反转)"""
@@ -445,10 +501,16 @@ class ClassList:
             vals = list(combo.cget('values'))
             if not (0 <= i < len(vals)): return False
             v = vals[i]
-            fixed = {t for t in (self._dropdown_term(x) for x in self.text_search_terms) if t}
-            if not v or v == self._SEP_LINE or v in fixed or v not in self.text_search_history: return False
-            self.text_search_history.remove(v)
-            self._refresh_search_boxes()
+            if not v or v == self._SEP_LINE: return False
+            if combo in getattr(self, '_replace_boxes', []):
+                history, fixed = self.replace_history, set()
+            else:
+                history = self.text_search_history
+                fixed = {t for t in (self._dropdown_term(x) for x in self.text_search_terms) if t}
+            if v in fixed or v not in history: return False
+            history.remove(v)
+            if combo in getattr(self, '_replace_boxes', []): self._refresh_replace_boxes()
+            else: self._refresh_search_boxes()
             try: combo.tk.call(lp, 'delete', i)  # 已展开的弹层同步删行: 否则要重开下拉才看到变化
             except Exception: pass
             return True
@@ -532,7 +594,7 @@ class ClassList:
         try:
             if '[ClassListState]' in self.config_file.read_text('utf-8'): return  # 已有段不注入
         except Exception: return
-        if self._DEFAULT_OPACITY_TERM not in self.text_search_terms:
+        if not any(ClassList._split_term_repl(t)[0] == self._DEFAULT_OPACITY_TERM for t in self.text_search_terms):
             self.text_search_terms.append(self._DEFAULT_OPACITY_TERM)
         self.save_search_box_only()
 
@@ -565,7 +627,7 @@ class ClassList:
         ttk.Button(row, text="关闭", width=5, command=d.destroy).pack(side="right", padx=(0, 5))
         pw_cfg = ttk.PanedWindow(d, orient="vertical"); pw_cfg.pack(fill="both", expand=True, padx=8, pady=(8, 4))
         f1 = ttk.Frame(pw_cfg); pw_cfg.add(f1, weight=1)
-        ttk.Label(f1, text="正文搜索词条(每行一条;[fg/bg#色号]前景/背景,缺省时前景;[-色号]纯标色不入下拉;双击色号改色)").pack(side="top", anchor="w")
+        ttk.Label(f1, text="正文搜索词条(每行一条; ~>后为替换串, 如 <rt>~><rb>; [fg/bg#色号]前景/背景,缺省时前景;[-色号]纯标色不入下拉;双击色号改色)").pack(side="top", anchor="w")
         text_search_box = tk.Text(f1, font=('Consolas', 10), undo=True, height=6)
         sb1 = ttk.Scrollbar(f1, command=text_search_box.yview); sb1.pack(side="right", fill="y")
         text_search_box.config(yscrollcommand=sb1.set); text_search_box.pack(fill="both", expand=True)
@@ -632,7 +694,16 @@ class ClassList:
         self._cw = cw  # 供自定义搜索对话框等定位父窗口
         cw.title("html内样式收集分析")
         def on_class_list_close():
+            if not cw.winfo_exists(): return  # 防重复关闭/悬空回调
             self._running = False
+            # 显式摘除历史删除登记: 下面会递归unbind('<Destroy>') 注销回调不再触发, 否则全局表会持有已销毁combobox
+            for _combo in (list(getattr(self, '_search_boxes', [])) + list(getattr(self, '_replace_boxes', []))
+                           + list(getattr(self, '_style_boxes', []))):
+                _HIST_DEL_TARGETS.pop(id(_combo), None)
+            for _ctx in list(getattr(self, '_preview_ctxs', [])):  # 主线程先释放各预览窗Tk图片
+                try:
+                    if cb := _ctx.get('cleanup'): cb()
+                except Exception: pass
             # 只取消最新一个链式定时器(run_step每1ms重排,任意时刻仅一个存活,旧id无需逐个取消)
             if getattr(self, '_after_id', None):
                 try:
@@ -671,7 +742,25 @@ class ClassList:
                     widget._tclCommands = None
             clear_tcl_commands_recursive(cw)
             self.save_history_state_only()  # 关窗局部保存: 仅当有搜索/替换历史或状态变化时写入(独立info日志)
+            # 线程池回收: 反复开关class列表时不再累积非守护线程(否则线程卡在等待/资源耗尽表现为无响应)
+            for _pool in (getattr(self, '_decode_pool', None), getattr(self, '_warm_pool', None)):
+                try:
+                    if _pool is not None: _pool.shutdown(wait=False)
+                except Exception as ex:
+                    logger.debug(f"线程池关闭跳过: {ex}")
+            try:
+                with self._ppm_lock:
+                    self._ppm_pending.clear(); self._ppm_waiters.clear(); self._ppm_done.clear()
+                    # _ppm_cache是EPUB级共享缓存, 无改动关窗保留; 有内存改动则清掉 防下次打开命中旧图/旧失败
+                    if self.modified_files:
+                        self._ppm_cache.clear(); self._ppm_failed.clear(); self._ppm_warned.clear()
+                        self._img_warm_shared.clear(); self._img_dims_shared.clear()
+            except Exception: pass
             clean_old_epub_cache()  # 关闭时清理旧缓存
+            for _lst in ('_search_boxes', '_style_boxes', '_replace_boxes', '_preview_ctxs',
+                         '_preview_on_terms_changed', '_toc_float_wins'):
+                try: getattr(self, _lst, []).clear()  # 断开对本窗已销毁控件的引用 防反复开关累积
+                except Exception: pass
             # 逐个销毁子组件容错TclError: tkdnd已删widget的Tcl命令, Tkinter再删报错中断destroy致僵尸窗口, 故逐个销毁再兜底destroy主窗
             for c in list(cw.children.values()):
                 try: c.destroy()
@@ -1448,7 +1537,9 @@ class ClassList:
                 se = ttk.Combobox(sf, validate="key", validatecommand=vcmd, values=self._combo_values(self.text_search_terms, self.text_search_history))
                 se.pack(side="left", fill="x", expand=1)
                 se.bind("<Return>", lambda e: do_find(reset=True))  # 回车触发搜索(历史由do_find延迟1秒记录)
-                self._bind_sep_combo(se, win, self._search_boxes, on_select=lambda: do_find(reset=True), on_clear=lambda: do_find(reset=True))
+                self._bind_sep_combo(se, win, self._search_boxes,
+                                     on_select=lambda: (_apply_term_repl(), do_find(reset=True)),
+                                     on_clear=lambda: do_find(reset=True))
                 self._bind_edit_menu(se)  # 右键编辑菜单(剪切/复制/黏贴/删除/全选)
                 self._bind_multiline_paste(se, on_change=lambda: do_find(reset=True))  # 跨行粘贴自动转义\n 并立即搜索
 
@@ -1458,7 +1549,9 @@ class ClassList:
                 global_search_var = tk.BooleanVar(value=bool(self._persist_search_state.get('global_match')))
                 global_search_var.trace_add("write", lambda *a: self._persist_search_state.__setitem__('global_match', global_search_var.get()))
                 # 勾选切换时强制重扫但不导航跳转(避免把用户"弹回"到结果1所在的文件) 重扫后同步回切换前的匹配位置
-                ttk.Checkbutton(sf, text="全局匹配", variable=global_search_var, command=lambda: do_find(reset=True, force=True, navigate=False)).pack(side="left", padx=5)
+                chk_group = ttk.Frame(sf)  # 全局匹配+替换视为一个整体: 内部小间距 外部统一收紧
+                chk_group.pack(side="left", padx=(3, 3))
+                ttk.Checkbutton(chk_group, text="全局匹配", variable=global_search_var, command=lambda: do_find(reset=True, force=True, navigate=False)).pack(side="left")
                 sl = ttk.Label(sf, text="0/0"); sl.pack(side="right", padx=5)
                 [ttk.Button(sf, text=t, width=3, command=lambda r=v: do_find(rev=r)).pack(side="right") for t, v in [("↓", 0), ("↑", 1)]]
 
@@ -1468,20 +1561,30 @@ class ClassList:
                 # 替换行: 替换输入框(独立历史下拉)+单个替换(当前目标)/全部替换; 替换语法沿用regex_manager(re.sub模板: \1 \g<name>...)
                 rf2 = ttk.Frame(right)
                 re_box = ttk.Combobox(rf2, validate="key", validatecommand=vcmd, values=self.replace_history[::-1])
+                def _apply_term_repl():
+                    """选中带~>的词条时搜索框只留前半, 后半填进替换框; 无替换串则保持原样"""
+                    q = se.get()
+                    if not q: return
+                    head, repl = ClassList._split_term_repl(q)
+                    if repl:
+                        se.set(head)  # 下拉显示完整词条, 选中后输入框只保留搜索正则
+                        re_box.set(repl)
                 self._bind_edit_menu(re_box)  # 右键编辑菜单(剪切/复制/黏贴/删除/全选)
                 self._bind_multiline_paste(re_box)  # 跨行粘贴自动转义\n
                 self._add_clear_btn(re_box)
+                self._bind_history_delete(re_box)  # 替换历史下拉: 指向历史项按Del/右键删除
                 # 右侧垫片与搜索行右侧(计数+↑↓)簇等宽 使替换框与搜索框左右缘对齐(动态同步)
                 rspacer = ttk.Frame(rf2, width=1)
-                btn_reall = ttk.Button(rf2, text="全部替换", command=lambda: do_replace_all())
-                btn_re = ttk.Button(rf2, text="替换", command=lambda: do_replace_cur())
-                rspacer.pack(side="right"); btn_reall.pack(side="right"); btn_re.pack(side="right", padx=(0, 3))
+                btn_reall = ttk.Button(rf2, text="全部替换", width=8, command=lambda: do_replace_all())
+                btn_re = ttk.Button(rf2, text="替换", width=5, command=lambda: do_replace_cur())
+                btn_re_pad = (5, 3)  # 左:与替换框留更大空隙; 右:与全部替换按钮间距
+                rspacer.pack(side="right"); btn_reall.pack(side="right"); btn_re.pack(side="right", padx=btn_re_pad)
                 re_box.pack(side="left", fill="x", expand=1)
                 def _align_replace_row(_e=None):
                     if not rf2.winfo_ismapped(): return
                     try:
                         target = sf.winfo_x() + se.winfo_x() + se.winfo_width() - rf2.winfo_x()  # 搜索框右缘(相对win)
-                        rspacer.config(width=max(0, rf2.winfo_width() - btn_re.winfo_width() - 3 - btn_reall.winfo_width() - int(target)))
+                        rspacer.config(width=max(0, rf2.winfo_width() - btn_re.winfo_width() - sum(btn_re_pad) - btn_reall.winfo_width() - int(target)))
                     except Exception: pass
                 win.bind("<Configure>", lambda e: win.after_idle(_align_replace_row), add="+")
                 rf2.bind("<Map>", lambda e: win.after_idle(_align_replace_row))  # 切换显示时重对齐
@@ -1493,7 +1596,7 @@ class ClassList:
                 def toggle_replace():
                     if replace_mode_var.get(): rf2.pack(side="top", fill="x", padx=2, pady=(0, 2), before=sv)  # before=sv保持行序(正文之上 sv右侧)
                     else: rf2.pack_forget()
-                ttk.Checkbutton(sf, text="替换", variable=replace_mode_var, command=toggle_replace).pack(side="left", padx=5)
+                ttk.Checkbutton(chk_group, text="替换", variable=replace_mode_var, command=toggle_replace).pack(side="left", padx=(2, 0))
                 if replace_mode_var.get(): rf2.pack(side="top", fill="x", padx=2, pady=(0, 2))  # 记忆为替换模式时初始展开
                 # wrap="word"渲染颜色多起来会造成卡顿 改为wrap="char"减轻渲染压力
                 # borderwidth=0: 去掉Text自带sunken边框(否则和1px分割线并排成双竖线)
@@ -2253,7 +2356,7 @@ class ClassList:
                         return None
 
                 # ===== 图片解码(方案B): 复用image_converter.exe新增imgd子命令 输出二进制PPM(P6)到stdout =====
-                _IMG_EXE = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent))) / "image_converter.exe"  # 打包取_MEIPASS 源码运行取本文件同目录
+                _IMG_EXE = _IMG_CONV_EXE  # 统一用模块级路径(打包取_MEIPASS 源码取本文件同目录)
                 _IMG_NATIVE = ('.png', '.gif')  # Tk photo原生支持格式 直接文件加载(保alpha) 其余格式经imgd解码
                 photos = OrderedDict()  # PhotoImage LRU 与Tk窗口绑定 仍每窗独立
                 ppm_cache = self._ppm_cache  # 压缩PPM缓存跨窗复用(避免每次新窗重解码首图0.42s)
@@ -2295,8 +2398,11 @@ class ClassList:
                     low=True: 预热调用 降子进程优先级(BELOW_NORMAL)给UI现场解码让路
                     ppm_cache 64MB字节上限 失败None; 背景色取画布深色#1E1E1E(透明像素合成 避免深底白框)"""
                     key = (zp, spec)
-                    if key in ppm_cache:
-                        ppm_cache.move_to_end(key); _ppm_mark_failed(key, False); return _ppm_unpack(ppm_cache[key])
+                    with self._ppm_lock:
+                        blob = ppm_cache.get(key)
+                        if blob is not None:
+                            ppm_cache.move_to_end(key); _ppm_mark_failed(key, False)
+                    if blob is not None: return _ppm_unpack(blob)
                     with self._ppm_lock:
                         if key in self._ppm_failed: return None  # 已知缺失/损坏: 不再重复起子进程/刷日志
                     if not _IMG_EXE.exists():
@@ -2321,14 +2427,15 @@ class ClassList:
                         if m := re.search(r"imgd-orig (\d+)x(\d+)", r.stderr.decode("ascii", "ignore")):
                             imgv["img_dims"][zp] = (int(m.group(1)), int(m.group(2)))
                     except Exception: pass
-                    ppm_cache[key] = _ppm_pack(r.stdout)  # 缓存zlib压缩位图(照片1.5-2x/插画3-5x) 内存占用大幅降低
-                    _ppm_mark_failed(key, False)
-                    try:  # 字节总量上限128MB(压缩后实际可容~2倍图量); 逐出优先"0"原尺寸条目(大) 保住盒式小条目
-                        total = sum(len(v) for v in ppm_cache.values())
-                        while total > 128 * 1024 * 1024 and ppm_cache:
-                            k0 = next((k for k, v in ppm_cache.items() if k[1] == "0"), None)
-                            total -= len(ppm_cache.pop(k0 or next(iter(ppm_cache)))[1])
-                    except Exception: pass
+                    with self._ppm_lock:
+                        ppm_cache[key] = _ppm_pack(r.stdout)  # 缓存zlib压缩位图(照片1.5-2x/插画3-5x) 内存占用大幅降低
+                        _ppm_mark_failed(key, False)
+                        try:  # 字节总量上限128MB(压缩后实际可容~2倍图量); 逐出优先"0"原尺寸条目(大) 保住盒式小条目
+                            total = sum(len(v) for v in ppm_cache.values())
+                            while total > 128 * 1024 * 1024 and ppm_cache:
+                                k0 = next((k for k, v in ppm_cache.items() if k[1] == "0"), None)
+                                total -= len(ppm_cache.pop(k0 or next(iter(ppm_cache)))[1])
+                        except Exception: pass
                     return r.stdout
 
                 def _ppm_spec(mode):
@@ -2356,7 +2463,11 @@ class ClassList:
                                 waiters = self._ppm_waiters.pop(key, [])
                                 # 禁止后台线程触Tk: 交给UI轮询队列执行(winfo_exists/after均须主线程)
                                 self._ppm_done.extend(waiters)
-                    self._decode_pool.submit(_task)
+                    try:
+                        self._decode_pool.submit(_task)
+                    except RuntimeError:
+                        with self._ppm_lock:  # 关窗时池已shutdown: 撤回等待项 避免残留
+                            self._ppm_pending.discard(key); self._ppm_waiters.pop(key, None)
 
                 def _drain_ppm_done():
                     """UI线程轮询后台解码完成队列: 立即重绘+150ms补绘(宿主可能尚未布局完成)"""
@@ -2382,9 +2493,10 @@ class ClassList:
                     if key in photos:
                         photos.move_to_end(key); return photos[key]
                     spec = _ppm_spec(mode)
-                    if (zp, spec) not in ppm_cache:
-                        with self._ppm_lock:
-                            failed = (zp, spec) in self._ppm_failed
+                    with self._ppm_lock:
+                        cached = (zp, spec) in ppm_cache
+                        failed = (zp, spec) in self._ppm_failed
+                    if not cached:
                         if not failed: _request_ppm(zp, spec, _img_repaint)
                         return None  # 单图后台解码中/已确认失败: 宿主留空 完成后重绘(失败不再重试)
                     local = _img_local_cached(zp) or _img_local(zp)
@@ -2423,18 +2535,23 @@ class ClassList:
 
                 def _warm_specs_parallel(order, spec):
                     """4线程并行调imgd预解码预热(子进程I/O密集 并行显著缩短热身时间)"""
+                    if not self._running: return
                     def _dec(pth):
                         if not self._running: return
                         if not pth.lower().endswith(exts): return
                         if (pth, spec) in _img_warm: return
                         if _get_ppm(pth, spec, low=True) is not None: _img_warm.add((pth, spec))
-                    list(imgv["warm_pool"].map(_dec, order))
+                    try:
+                        list(imgv["warm_pool"].map(_dec, order))
+                    except RuntimeError:
+                        pass  # 关窗时池已shutdown: 预热直接结束, 不再submit
 
                 def _warm_box_spec(spec):
                     """首次用到某盒式规格(面板/浮窗适配尺寸)后 后台并行预解码全部图片 该规格后续切图零等待
                     spec须剥掉p前缀转成_get_ppm实际key(曾因带p前缀key错位预热全白热)
                     宿主未布局完成的失真小规格(如48x48宽不足120)不预热 重绘出真实规格后再触发
                     盒式热完补热"0"原尺寸(100%模式切图零等待; 逐出策略优先挤"0"不会挤掉盒式条目)"""
+                    if not self._running: return
                     if spec in imgv["warm_specs"]: return
                     try:
                         ppm_spec = spec[1:] if spec.startswith("p") else spec
@@ -2444,7 +2561,9 @@ class ClassList:
                     imgv["warm_specs"].add(spec)
                     order = _warm_order_from_tree()
                     def _run():
+                        if not self._running: return
                         _warm_specs_parallel(order, ppm_spec)
+                        if not self._running: return
                         _warm_specs_parallel(order, "0")
                     threading.Thread(target=_run, daemon=True).start()
 
@@ -2456,7 +2575,7 @@ class ClassList:
                         "chapter_only": bool(self._persist_search_state.get('chapter_only', False)),
                         "scope_btns": [],
                         "floats": [],  # 多开: 每个独立图片预览浮窗一个上下文dict(win/cv/mode/link/fchapter_only/flist/fidx/finfo/pinned/link_btn/pin_btn)
-                        "warm_pool": ThreadPoolExecutor(max_workers=max(2, min(8, (os.cpu_count() or 4) - 1)))}  # 预热线程池(按核数自适应 尽量缩短预热窗口)
+                        "warm_pool": self._warm_pool}  # 预热线程池(ClassList级共享 随主窗关闭统一shutdown)
 
                 def _floats():
                     """存活的图片预览浮窗上下文列表(顺带清理已销毁的)"""
@@ -4472,6 +4591,17 @@ class ClassList:
                 win.bind("<Control-Z>", lambda e: (_redo(), "break")[1])  # Ctrl+Shift+Z 重做
 
                 # 关窗前提交未保存编辑+记忆分割线位置
+                def _cleanup_tk_images():
+                    """主线程显式释放PhotoImage: 防止窗口销毁后由后台GC触发__del__去调Tk(会卡顿/报main thread is not in main loop)"""
+                    try:
+                        pc = imgv.get("pcanvas")
+                        if pc is not None: pc._photo = None
+                        for c in imgv.get("floats", []):
+                            cv = c.get("cv")
+                            if cv is not None: cv._photo = None
+                    except Exception: pass
+                    try: photos.clear()
+                    except Exception: pass
                 def _on_win_close():
                     try: _save_sash_pos(); _save_sash_v()
                     except Exception: pass
@@ -4485,6 +4615,7 @@ class ClassList:
                     self._preview_on_terms_changed[:] = [cb for cb in self._preview_on_terms_changed if cb is not on_terms_changed]
                     if getattr(self, "preview_window", None) is win:
                         self.preview_window = self._preview_ctxs[-1]["win"] if self._preview_ctxs else None
+                    _cleanup_tk_images()  # 主线程先放掉PhotoImage引用
                     win.destroy()
                 win.protocol("WM_DELETE_WINDOW", _on_win_close)
 
@@ -4744,7 +4875,13 @@ class ClassList:
                 def do_find(rev=False, reset=False, navigate=True, force=False):
                     raw = se.get()
                     ct = ClassList._parse_color_term(raw) if raw.strip().startswith('[') else None
-                    q = ct.raw if ct else raw  # 去掉[色号]前缀仅按正则搜索
+                    q = ct.raw if ct else ClassList._split_term_repl(raw)[0]  # 去掉[色号]前缀/~>替换串 仅按搜索正则匹配
+                    hist_term = q
+                    if q:  # 历史用对应固定词条的完整形式(含~>后半), 避免选中后只记前半
+                        for _t in self.text_search_terms:
+                            _dt = self._dropdown_term(_t.strip())
+                            if _dt and ClassList._split_term_repl(_dt)[0] == q:
+                                hist_term = _dt; break
                     if not q:
                         # 清空查询: 取消挂起记录 清除高亮
                         hid = state.pop('hist_id', None)
@@ -4825,8 +4962,8 @@ class ClassList:
 
                     # 仅新查询时挂起记录(导航不重置计时 1秒后照常记录)
                     if is_new:
-                        state['hist_id'] = win.after(1000, lambda q=q: self._record_history(
-                            q, self.text_search_history,
+                        state['hist_id'] = win.after(1000, lambda term=hist_term: self._record_history(
+                            term, self.text_search_history,
                             fixed={dt for t in self.text_search_terms if (dt := self._dropdown_term(t.strip())) is not None}))
                     # 重扫后同步记忆位置: 同文件取起点最近邻(span删改后漂移精确相等常失配); 比较取span[0]起点; 无匹配则置-1回落定位模式; 仅锚定到当前文件(否则min()会选中跨文件任意远处匹配致计数乱跳)
                     if keep is not None and keep[0] == state["current_file"]:
@@ -4927,7 +5064,7 @@ class ClassList:
                     """取当前搜索正则(去[色号]前缀)与替换串 编译失败返回None"""
                     raw = se.get()
                     ct = ClassList._parse_color_term(raw) if raw.strip().startswith('[') else None
-                    q = ct.raw if ct else raw
+                    q = ct.raw if ct else ClassList._split_term_repl(raw)[0]
                     if not q: return None
                     try: return re.compile(q), re_box.get()
                     except re.error as e:
@@ -5121,6 +5258,7 @@ class ClassList:
                 # 多预览窗上下文: 默认复用最近一个, 右键"打开新窗口"另建独立窗
                 ctx = {"win": win, "load": load_content_to_text, "refresh": _refresh_files, "on_terms_changed": on_terms_changed,
                        "open_img_float": _open_img_float_for,  # class文件树图片→浮窗(兼容入口)
+                       "cleanup": _cleanup_tk_images,  # 主窗关闭时逐个预览窗显式释放Tk图片
                        "reading_imgs": _reading_imgs, "img_nav": _img_nav, "img_state": state}  # 独立图片窗链接时联动用
                 self._preview_ctxs.append(ctx)
                 self._preview_on_terms_changed.append(on_terms_changed)
