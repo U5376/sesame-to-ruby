@@ -28,7 +28,7 @@ from Image import icon_base64
 from tooltip import ToolTip
 from epub_ncx_generator import EpubNCXGenerator
 from regex_manager import RegexManager, AutoScrollbar
-from class_list import ClassList
+from class_list import ClassList, _safe_destroy
 
 # ===================================================================== #
 # 多进程工作函数 (提取到模块层级，脱离GUI依赖，实现纯数据流转)
@@ -444,6 +444,8 @@ class EpubProcessor:
         self.text_search_history, self.style_filter_history = [], []
         self.replace_history = []  # 替换框独立历史(关class窗口局部落盘[ClassListState].replace_history)
         self._search_state = {'replace_mode': False, 'global_match': False, 'toc_mode': 'collapsed', 'chapter_only': False}  # class_list预览状态记忆
+        self._reader_settings = {'reader_mode': False, 'theme': 'light', 'size': 12, 'font': '宋体',
+                                 'layout': 'float', 'img_ratio': 0.8}  # 阅读模式共享设置(主题/字体/字号/形态/置顶/图片高度占比; pinned缺失=用户未切换过)
         self.log_level_var = self._settings_vars_dict.setdefault('log_level', tk.StringVar(value="info"))
         self.load_app_settings()
         recorder = self.win_size.setup(root, "main", "350x620+600+160")
@@ -1295,7 +1297,8 @@ class EpubProcessor:
                   self.config_file,
                   self.text_search_history, self.style_filter_history,
                   getattr(self, 'tag_menu_terms', None),
-                  getattr(self, 'replace_history', None), getattr(self, '_search_state', None))
+                  getattr(self, 'replace_history', None), getattr(self, '_search_state', None),
+                  getattr(self, '_reader_settings', None))
 
     def save_app_settings(self, return_config=False):
         """保存到配置文件，或返回ConfigParser对象"""
@@ -1315,6 +1318,15 @@ class EpubProcessor:
                                     'global_match': '1' if _ps.get('global_match') else '0',
                                     'toc_mode': _ps.get('toc_mode') or 'collapsed',
                                     'image_scope': 'chapter' if _ps.get('chapter_only') else 'global'}
+        _rs = getattr(self, '_reader_settings', {})
+        _pv = _rs.get('pinned')  # 缺失(用户从未切换)= '' 空值, 载入时据此恢复"未设置"状态(弹窗态默认置顶)
+        config['ReaderSettings'] = {'reader_mode': '1' if _rs.get('reader_mode') else '0',
+                                    'theme': _rs.get('theme') or 'light',
+                                    'size': str(int(_rs.get('size') or 12)),
+                                    'font': _rs.get('font') or '宋体',
+                                    'layout': _rs.get('layout') if _rs.get('layout') in ('float', 'docked') else 'float',
+                                    'img_ratio': f"{float(_rs.get('img_ratio', 0.8) or 0.8):g}",
+                                    'pinned': '' if _pv is None else ('1' if _pv else '0')}
         if return_config: return config
         try:
             import io
@@ -1350,6 +1362,20 @@ class EpubProcessor:
                                       'global_match': sec.getboolean('global_match', False),
                                       'toc_mode': sec.get('toc_mode', 'collapsed'),
                                       'chapter_only': sec.get('image_scope', 'global') == 'chapter'}
+            if 'ReaderSettings' in config:
+                sec = config['ReaderSettings']
+                try: rsize = sec.getint('size', 12)
+                except Exception: rsize = 12
+                try: rratio = float(sec.get('img_ratio', 0.8) or 0.8)  # 阅读窗图片高度占比
+                except Exception: rratio = 0.8
+                self._reader_settings = {'reader_mode': sec.getboolean('reader_mode', False),
+                                         'theme': sec.get('theme', 'light') if sec.get('theme', 'light') in ('light', 'dark') else 'light',
+                                         'size': max(8, min(24, rsize)),
+                                         'font': sec.get('font', '宋体') or '宋体',
+                                         'layout': sec.get('layout', 'float') if sec.get('layout', 'float') in ('float', 'docked') else 'float',
+                                         'img_ratio': max(0.2, min(1.0, rratio))}
+                _pv = (sec.get('pinned') or '').strip()  # 空/缺失 = 用户从未手动切换过置顶(保持"未设置", 弹窗态默认置顶)
+                if _pv: self._reader_settings['pinned'] = sec.getboolean('pinned', False)
             if hasattr(self, 'regex_manager'): self.regex_manager.set_log_level(self.log_level_var.get())
             logger.info(f"加载配置:[{self.log_level_var.get()}] {self.config_file}")
         except Exception as e: logger.error(f"加载配置失败: {e}")
@@ -1366,6 +1392,9 @@ class EpubProcessor:
             'Auto' if name == 'max_workers_var' else
             '')
         for name, var in self._settings_vars_dict.items()]
+        self._reader_settings.update({'reader_mode': False, 'theme': 'light', 'size': 12, 'font': '宋体',
+                                      'layout': 'float', 'img_ratio': 0.8})
+        self._reader_settings.pop('pinned', None)  # 重置置顶为"未设置": 弹窗态回到默认置顶, 停靠态默认不置顶
         # 同步重置正则规则
         if hasattr(self, 'regex_manager'): self.regex_manager.reset_to_default()
 
@@ -1434,7 +1463,8 @@ if __name__ == "__main__":
         for c in list(root.children.values()):
             try: c.destroy()
             except tk.TclError: pass
-        try: root.destroy()
+        # root自身同样可能登记了已被回调自行删除的同名Tcl命令, 先注销登记再销毁, 否则报"can't delete Tcl command"
+        try: _safe_destroy(root)
         except tk.TclError as e: logger.warning(f"主窗口销毁告警(可忽略): {e}")
     root.protocol("WM_DELETE_WINDOW", on_app_close)
     atexit.register(lambda: [shutil.rmtree(d, ignore_errors=True) for d in getattr(processor, '_exclude_tempdirs', set())])

@@ -25,6 +25,8 @@ import lxml.html
 from bs4 import BeautifulSoup, NavigableString
 from loguru import logger
 from tkinterdnd2 import DND_FILES
+from reader_view import (build_reader_view, InlineBox, LayoutEngine, StyleMetrics,
+                        disp_to_src_span, src_to_disp_span)
 
 # ===== 搜索框历史项删除: 全局只绑一次 <Delete>/<Button-3>, 按指针命中分发到已登记的搜索框 =====
 # (旧写法每个预览窗各加2条全局绑定且关窗不注销: 绑定累积 + 闭包一直持有ClassList实例致内存不释放)
@@ -62,8 +64,7 @@ def _float_pin_set(win, flags, key, on, btn=None):
     flags=状态字典(state 或局部 {"on": bool}); btn=None 用于建窗时只应用状态不切按钮"""
     on = bool(on)
     flags[key] = on
-    try: win.attributes('-topmost', on)
-    except tk.TclError: pass
+    _win_set_topmost(win, on)
     if btn is not None:
         try:
             btn.config(bg=("#0078D4" if on else "#F0F0F0"), fg=("white" if on else "#555555"))
@@ -97,32 +98,368 @@ def _win_get_style(win):
     except Exception: return None
 
 
+def _win_is_topmost_hwnd(hwnd):
+    """Win32: 该HWND是否带WS_EX_TOPMOST(0x8)"""
+    try:
+        import ctypes
+        return bool(ctypes.windll.user32.GetWindowLongW(hwnd, -20) & 0x8)
+    except Exception: return False
+
+
+def _win_is_topmost(win):
+    """窗口当前是否真的在置顶层: 读Win32的WS_EX_TOPMOST位(不看Tk缓存, 重建HWND后Tk缓存会说谎)"""
+    try:
+        if win is None or not win.winfo_exists(): return False
+        fr = win.wm_frame(); hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+        return _win_is_topmost_hwnd(hwnd)
+    except Exception: return False
+
+
+def _win_set_topmost(win, topmost):
+    """置顶/取消置顶统一入口: 走Tk自己的 -topmost 属性(它真正改写WS_EX_TOPMOST, 同时同步Tk内部状态)。
+    不能绕过Tk直接SetWindowPos改该位: Tk内部仍记着旧值, 之后任何一次 attributes('-topmost') 读取
+    都会按旧值把窗口重新摆回去(表现为"刚置顶就被清掉", 而Win32侧读到的位也随之消失)。
+    已是目标态时直接返回: Tk每次写-topmost都会SetWindowPos(HWND_TOPMOST), 把窗口重新插到置顶层最前,
+    什么都没变却反复写就是"闪烁出置顶层"的来源"""
+    try:
+        if win is None or not win.winfo_exists(): return
+        topmost = bool(topmost)
+        try: _tk = bool(int(win.attributes('-topmost')))
+        except Exception: _tk = None
+        if _tk == topmost and _win_is_topmost(win) == topmost: return
+        win.attributes('-topmost', topmost)
+    except Exception: pass
+
+
+def _win_get_owner(win):
+    """Win32: 取GWLP_HWNDPARENT(所有者窗口句柄); 0=无owner, None=读取失败"""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        fr = win.wm_frame(); hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+        fn = getattr(u, 'GetWindowLongPtrW', None) or u.GetWindowLongW
+        fn.restype = ctypes.c_void_p
+        return int(fn(ctypes.c_void_p(hwnd), -8) or 0)
+    except Exception: return None
+
+
 def _win_set_owner(win, owner, topmost=False):
     """Win32: 把win挂为owner的"所有者窗口"(GWLP_HWNDPARENT)。
     overrideredirect的WS_POPUP窗口会被系统放在普通顶层窗口之上(表现为常驻置顶);
     挂owner后归入owner的z序组: 只保证在owner之上 其他程序窗口可以正常覆盖它。
-    topmost=True时保留WS_EX_TOPMOST(置顶按钮开启); False时显式清除该位(彻底消除popup常驻置顶)"""
+    topmost=True时保留WS_EX_TOPMOST(置顶按钮开启); False时显式清除该位(彻底消除popup常驻置顶)。
+    owner没变时不再重复写: 每次改写GWLP_HWNDPARENT都会让系统重排该窗口的z序,
+    在可见窗口上反复写就是"闪一下"的来源"""
     try:
         import ctypes
         fr = win.wm_frame(); hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
         if owner is None: oh = 0
         else:
             fr2 = owner.wm_frame(); oh = int(fr2, 16) if str(fr2).startswith('0x') else int(fr2)
-        ctypes.windll.user32.SetWindowLongPtrW(hwnd, -8, oh)  # GWLP_HWNDPARENT=-8
-        # 显式同步WS_EX_TOPMOST(0x00000008): topmost=False清除 解决overrideredirect popup常驻置顶
-        ex = ctypes.windll.user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE=-20
-        ex = (ex | 0x8) if topmost else (ex & ~0x8)
-        ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex)
-        ctypes.windll.user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x10 | 0x20)
+        if _win_get_owner(win) != oh:
+            ctypes.windll.user32.SetWindowLongPtrW(hwnd, -8, oh)  # GWLP_HWNDPARENT=-8
+        _win_set_topmost(win, topmost)  # 置顶态统一走Tk属性(与Tk内部状态同步, 避免被后续读取覆盖)
     except Exception: pass
+
+
+def _win_set_taskbar(win, topmost=False):
+    """Win32: 让 overrideredirect 的 WS_POPUP 窗口像主窗口一样进任务栏/Alt+Tab。
+    overrideredirect 后窗口是 WS_POPUP 且无 owner, 系统默认不给任务栏按钮;
+    这里显式加 WS_EX_APPWINDOW、去掉 WS_EX_TOOLWINDOW、清空 GWLP_HWNDPARENT(有owner就不进任务栏),
+    并用 SetWindowPos(FRAMECHANGED) 让外壳重新登记任务栏条目。需在 deiconify 之前调用。
+    样式已就位时不再重复改样式/发FRAMECHANGED(那是每次置顶切换都会触发的整窗重排)"""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        fr = win.wm_frame(); hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+        ex = u.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+        need = (ex & 0x40000) == 0 or (ex & 0x80) or (_win_get_owner(win) not in (0, None))
+        if need:
+            ex = (ex | 0x40000) & ~0x80       # WS_EX_APPWINDOW(0x40000) | ~WS_EX_TOOLWINDOW(0x80)
+            u.SetWindowLongW(hwnd, -20, ex)
+            u.SetWindowLongPtrW(hwnd, -8, 0)  # GWLP_HWNDPARENT=0: 解除owner(owner窗口不进任务栏)
+            u.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x20)  # NOSIZE|NOMOVE|NOZORDER|FRAMECHANGED
+        _win_set_topmost(win, topmost)  # 置顶态统一走Tk属性(与Tk内部状态同步, 避免被后续读取覆盖)
+    except Exception: pass
+
+
+def _win_place_below(win, ref):
+    """Win32: 把win放到ref窗口的正下方(不改尺寸/位置/焦点); ref不可用时忽略。
+    用于阅读区停靠时主窗口让位: 主窗恢复独立形态后仍须在预览窗之下, 否则会盖住阅读区。
+    带安全: SetWindowPos的hWndInsertAfter若指向置顶窗口, 系统会把win一并提成置顶窗口(表现为"闪出置顶层");
+    而win本身已置顶时插到普通窗口之后又会被系统摘掉置顶位。两种情况都直接不动:
+    ref置顶时win本来就该在它下面, 想压上去就点亮自己的置顶按钮"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        if ref is None or not ref.winfo_exists(): return
+        fr = win.wm_frame(); hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+        fr2 = ref.wm_frame(); rh = int(fr2, 16) if str(fr2).startswith('0x') else int(fr2)
+        if hwnd == rh: return
+        if _win_is_topmost_hwnd(rh) or _win_is_topmost_hwnd(hwnd): return
+        u.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(rh), 0, 0, 0, 0,
+                       0x1 | 0x2 | 0x10)  # NOSIZE|NOMOVE|NOACTIVATE
+    except Exception: pass
+
+
+def _win_raise_above(win, ref):
+    """Win32: 把win放到ref窗口的正上方(仅紧邻一层, 不越过其他窗口); ref不可用时忽略。
+    停靠窗overrideredirect重建HWND后会掉到预览窗之下, 预览窗右缘那1px边框就会盖在主窗左缘上。
+    带安全: ref正上方若恰好是置顶窗口, 直接插过去会让系统把win一并提成置顶窗口
+    (表现为"点一下主窗就闪进置顶层, 又被owner隐式规则压回去"); ref置顶时直接不动,
+    这时win本来就到不了ref之上, 要压在上面就点亮自己的置顶按钮"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        if ref is None or not ref.winfo_exists(): return
+        fr = win.wm_frame(); hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+        fr2 = ref.wm_frame(); rh = int(fr2, 16) if str(fr2).startswith('0x') else int(fr2)
+        if hwnd == rh: return
+        if _win_is_topmost_hwnd(rh) or _win_is_topmost_hwnd(hwnd): return  # 不跨带: 跨带必被系统改写置顶位
+        prev = u.GetWindow(rh, 3)  # GW_HWNDPREV: ref正上方的窗口
+        anchor = prev if (prev and not _win_is_topmost_hwnd(prev)) else 0  # 0=HWND_TOP: 落在普通带最前
+        u.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(anchor), 0, 0, 0, 0,
+                       0x1 | 0x2 | 0x10)  # NOSIZE|NOMOVE|NOACTIVATE
+    except Exception: pass
+
+
+def _win_is_above(win, ref):
+    """Win32: win 当前是否在 ref 之上(从ref沿GW_HWNDPREV逐层往上找, 上限60层); 不可用时返回False"""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        fr = win.wm_frame(); h = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+        fr2 = ref.wm_frame(); rh = int(fr2, 16) if str(fr2).startswith('0x') else int(fr2)
+        if h == rh: return True
+        cur, n = rh, 0
+        while cur and n < 60:
+            cur = u.GetWindow(cur, 3)  # GW_HWNDPREV
+            if not cur: return False
+            if cur == h: return True
+            n += 1
+    except Exception: pass
+    return False
+
+
+def _win_ensure_above(win, ref):
+    """仅做"纠偏": win 已经不在 ref 之上时才补放回 ref 正上方。
+    每次点击都无条件搬一次会把刚被系统前置的窗口又按回去(表现为"点了窗口反而跑到别的窗口后面")"""
+    try:
+        if _win_is_above(win, ref): return
+    except Exception: pass
+    _win_raise_above(win, ref)
+
+
+def _win_raise_top(win):
+    """Win32: 把已置顶的窗口提到置顶层最前(不依赖前台权限, 不抢焦点)。
+    置顶按钮"点亮即提级"用它: SetForegroundWindow 在点击工具栏子控件时可能被系统拒绝,
+    窗口虽已置顶但仍留在置顶层里靠后的位置, 表现为"点了置顶却没到最前"。
+    必须配合 WS_EX_TOPMOST 使用: hWndInsertAfter=HWND_TOPMOST 保证插到置顶层顶部"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        if win is None or not win.winfo_exists(): return
+        fr = win.wm_frame(); hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+        u.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(-1), 0, 0, 0, 0,
+                       0x1 | 0x2 | 0x10)  # NOSIZE|NOMOVE|NOACTIVATE, HWND_TOPMOST
+    except Exception: pass
+
+
+def _win_activate(win):
+    """Win32: 显式激活窗口并提到最前(SetForegroundWindow + BringWindowToTop)。
+    overrideredirect/挂owner的窗口在其它程序窗口为前台时, 点击其工具栏子控件系统不会激活它
+    (按钮有反应但窗口仍留在后面, 要先点一下别的窗口才行); 在点击回调里显式激活即可。
+    点击发生在本进程窗口上时本进程拥有前台权限, SetForegroundWindow可以成功"""
+    try:
+        import ctypes
+        if win is None or not win.winfo_exists(): return
+        fr = win.wm_frame(); hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+        u = ctypes.windll.user32
+        u.BringWindowToTop(ctypes.c_void_p(hwnd))
+        u.SetForegroundWindow(ctypes.c_void_p(hwnd))
+    except Exception: pass
+
+
+def _cancel_pending_afters(widget):
+    """销毁控件树前取消其上注册但尚未触发的 after 定时器。
+    Tk 的 destroy 只删 Tcl 命令、不取消定时器; 悬空的定时器脚本(就是个命令名)在
+    Tkinter 用对象id作命令名、id被后续注册复用时, 会空参调用到新注册的回调
+    (实测: 阅读窗来回切换时报 lambda 缺 e 参数 / invalid command name)"""
+    if widget is None: return
+    try:
+        names = set()
+        stack = [widget]
+        while stack:
+            w = stack.pop()
+            cmds = getattr(w, '_tclCommands', None)
+            if cmds: names.update(cmds)
+            try: stack.extend(w.winfo_children())
+            except Exception: pass
+        if not names: return
+        tk_ = widget.tk
+        for aid in tk_.splitlist(tk_.call('after', 'info')):
+            try:
+                if tk_.splitlist(tk_.call('after', 'info', aid))[0] in names:
+                    tk_.call('after', 'cancel', aid)
+            except Exception: pass
+    except Exception: pass
+
+
+def _clear_tcl_commands(widget):
+    """递归注销控件树的Tcl命令登记并置空, 让Misc.destroy跳过删除。
+    Tkinter用 repr(id(包装函数))+函数名 作Tcl命令名; after回调触发后包装对象被回收,
+    id被后续注册复用就会产生同名命令, 两个登记表里各存一份, 一方deletecommand后另一方
+    再删即报 "can't delete Tcl command" 并中断destroy, 留下僵尸窗口(多EPUB连续开关窗实测)。"""
+    if widget is None: return
+    for child in list(getattr(widget, 'children', {}).values()):
+        _clear_tcl_commands(child)
+    cmds = getattr(widget, '_tclCommands', None)
+    if not cmds: return
+    tk_ = widget.tk
+    for name in list(cmds):
+        try: tk_.deletecommand(name)
+        except Exception: pass
+    widget._tclCommands = None
+
+
+def _safe_destroy(widget):
+    """关闭控件树: 先取消待触发的after(命令注销后再触发会报invalid command name),
+    再注销Tcl命令登记, 最后destroy; 极端情况兜底Tcl级destroy, 保证窗口必被销毁"""
+    if widget is None: return
+    try:
+        if not widget.winfo_exists(): return
+    except Exception: return
+    _cancel_pending_afters(widget)
+    _clear_tcl_commands(widget)
+    try:
+        widget.destroy()
+    except Exception:
+        try: widget.tk.call('destroy', widget._w)
+        except Exception: pass
 
 
 _IMG_CONV_EXE = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent))) / "image_converter.exe"
 
 
+def _img_head_dims(head):
+    """从图片文件头取原始宽高(只读头部, 不解码整图); 认不出的格式返回None。
+    用途: 判断行内小图(gaiji字形/脚注图标)要不要按1.3em规格渲染, 不必先解码整张图。"""
+    try:
+        if head[:8] == b'\x89PNG\r\n\x1a\n' and len(head) >= 24:
+            return struct.unpack('>II', head[16:24])
+        if head[:6] in (b'GIF87a', b'GIF89a') and len(head) >= 10:
+            return struct.unpack('<HH', head[6:10])
+        if head[:2] == b'BM' and len(head) >= 26:
+            w, h = struct.unpack('<ii', head[18:26])
+            return (abs(w), abs(h))
+        if head[:4] == b'RIFF' and head[8:12] == b'WEBP' and len(head) >= 30:
+            tag = head[12:16]
+            if tag == b'VP8X':
+                return (int.from_bytes(head[24:27], 'little') + 1,
+                        int.from_bytes(head[27:30], 'little') + 1)
+            if tag == b'VP8L':
+                v = int.from_bytes(head[21:25], 'little')
+                return ((v & 0x3FFF) + 1, ((v >> 14) & 0x3FFF) + 1)
+            if tag == b'VP8 ':
+                return (int.from_bytes(head[26:28], 'little') & 0x3FFF,
+                        int.from_bytes(head[28:30], 'little') & 0x3FFF)
+        if head[:2] == b'\xff\xd8':  # JPEG: 找SOFn段(帧头里有宽高)
+            i, n = 2, len(head)
+            while i + 9 <= n:
+                if head[i] != 0xFF:
+                    i += 1
+                    continue
+                mk = head[i + 1]
+                if mk == 0xFF:
+                    i += 1
+                    continue
+                if mk == 0x01 or 0xD0 <= mk <= 0xD8:
+                    i += 2
+                    continue
+                seg = struct.unpack('>H', head[i + 2:i + 4])[0]
+                if 0xC0 <= mk <= 0xCF and mk not in (0xC4, 0xC8, 0xCC):
+                    h = struct.unpack('>H', head[i + 5:i + 7])[0]
+                    w = struct.unpack('>H', head[i + 7:i + 9])[0]
+                    return (w, h)
+                if seg < 2:
+                    break
+                i += 2 + seg
+    except Exception:
+        return None
+    return None
+
+
+def _img_head_alpha(head):
+    """从图片文件头判断是否含透明像素(只读头部, 不解码整图); 认不出的格式按不透明处理。
+    用途: gaiji字形多是透明底深色图, 深色主题下直接按背景色合成会变成白底方块,
+    需要单独按"墨迹"渲染(亮度转alpha + 主题字色)。"""
+    try:
+        if head[:8] == b'\x89PNG\r\n\x1a\n':
+            if len(head) >= 26 and head[25] in (4, 6):  # IHDR颜色类型: 灰度+alpha / RGBA
+                return True
+            i = 8  # 调色板图的透明色在tRNS块里; 块名是ASCII, 顺序解析不会误命中压缩数据
+            while i + 8 <= len(head):
+                ln = int.from_bytes(head[i:i + 4], 'big')
+                typ = head[i + 4:i + 8]
+                if typ == b'tRNS':
+                    return True
+                if typ in (b'IDAT', b'IEND'):
+                    return False
+                i += 12 + ln
+            return False
+        if head[:6] in (b'GIF87a', b'GIF89a'):
+            j = head.find(b'\x21\xf9\x04')  # 图形控制扩展: 第4字节bit0=透明色标志
+            return bool(j >= 0 and len(head) > j + 3 and head[j + 3] & 0x01)
+        if head[:4] == b'RIFF' and head[8:12] == b'WEBP':
+            if head[12:16] == b'VP8X' and len(head) >= 21:
+                return bool(head[20] & 0x10)  # ALPH标志
+            if head[12:16] == b'VP8L' and len(head) >= 25:
+                return bool(head[24] & 0x10)
+        return False
+    except Exception:
+        return False
+
+
+_INV255 = bytes(255 - i for i in range(256))  # 亮度取反查表: alpha = 255 - 亮度
+
+
+def _ppm_box_avg(arr, w, h, tw, th):
+    """单通道字节数组盒式缩小(先横向按行求和再纵向累加): 每源像素只读一次,
+    比逐像素多重循环快数倍。用于透明底gaiji"先算透明度再缩小"(反过来会把细笔画洗白)。"""
+    xs = [(i * w // tw, max(i * w // tw + 1, (i + 1) * w // tw)) for i in range(tw)]
+    ys = [(i * h // th, max(i * h // th + 1, (i + 1) * h // th)) for i in range(th)]
+    hx = bytearray(tw * h)
+    mv = memoryview(arr)
+    for y in range(h):
+        base = y * w
+        ob = y * tw
+        for tx in range(tw):
+            x0, x1 = xs[tx]
+            hx[ob + tx] = sum(mv[base + x0:base + x1]) // (x1 - x0)
+    out = bytearray(tw * th)
+    for ty in range(th):
+        y0, y1 = ys[ty]
+        ob = ty * tw
+        for tx in range(tw):
+            s = 0
+            for yy in range(y0, y1):
+                s += hx[yy * tw + tx]
+            out[ob + tx] = s // (y1 - y0)
+    return out
+
+
 class _ImgCache:
     """同一EPUB跨ClassList实例共享的图片解码缓存(PhotoImage仍每窗独立, 这里只存Tk无关字节)"""
-    __slots__ = ('ppm', 'failed', 'warned', 'warm', 'dims', 'lock', 'stamp')
+    __slots__ = ('ppm', 'failed', 'warned', 'warm', 'dims', 'alpha', 'lock', 'stamp')
 
     def __init__(self, stamp):
         self.ppm = OrderedDict()
@@ -130,8 +467,598 @@ class _ImgCache:
         self.warned = set()
         self.warm = set()
         self.dims = {}
+        self.alpha = {}
         self.lock = threading.RLock()
         self.stamp = stamp
+
+
+# =============================================================================
+# 阅读区画布渲染(Canvas 自绘)
+# 正文/注音/图片全是 Canvas item, 整个阅读区只有 1 个 HWND:
+#   旧方案用 tk.Text + 每条注音内嵌 Frame/Label(每条注音 3 个 HWND),
+#   正文与注音分属两个渲染器, 内嵌窗口位置要等 Tk idle 回调后才算 -> 首帧必然错位。
+# 这里配套 reader_view.py 的排版引擎使用。
+# =============================================================================
+
+
+def build_styles(base, bold=None, rt=None):
+    """用 tkfont.Font 组装排版引擎需要的样式度量(base/bold/rt)。
+
+    用法: build_styles(**{'base': f1, 'bold': f2, 'rt': f3})
+    三个参数都是 tkfont.Font 对象。
+    """
+    bold = bold or base
+    rt = rt or base
+
+    def mk(font):
+        return StyleMetrics(measure=lambda t, f=font: f.measure(t),
+                            ascent=font.metrics('ascent'),
+                            descent=font.metrics('descent'),
+                            linespace=font.metrics('linespace'))
+
+    return {'base': mk(base), 'bold': mk(bold), 'rt': mk(rt)}
+
+
+class ReaderTheme:
+    """阅读区配色。"""
+
+    def __init__(self, bg='#FFFFFF', fg='#222222', rt_fg='#666666',
+                 sel_bg='#B5D3F0', img_bg='#FFFFFF', cur_bg='#DDEBFF',
+                 img_cur_bg='#FFF2A8'):
+        self.bg = bg
+        self.fg = fg
+        self.rt_fg = rt_fg
+        self.sel_bg = sel_bg
+        self.img_bg = img_bg
+        self.cur_bg = cur_bg
+        self.img_cur_bg = img_cur_bg
+
+
+class CanvasReader:
+    """把 reader_view 的内容画到 Canvas 上, 并提供选区/命中/滚动。"""
+
+    # item 分组标签: 换主题时按组改颜色, 不用逐 item 记
+    TAG_BASE = 'rbase'
+    TAG_RT = 'rrt'
+    TAG_RULE = 'rrule'
+    TAG_IMG = 'rimg'
+    TAG_PH = 'rph'
+    TAG_SEL = 'rsel'
+    TAG_CUR = 'rcur'
+    TAG_IMGCUR = 'rimgcur'
+
+    def __init__(self, canvas, engine: LayoutEngine, theme: ReaderTheme,
+                 fonts: dict, ruby_gap: float = 1.0, pad_x: float = 14.0,
+                 pad_y: float = 4.0):
+        self.canvas = canvas
+        self.engine = engine
+        self.theme = theme
+        self.fonts = fonts              # {'base':Font,'bold':Font,'rt':Font}
+        self.ruby_gap = ruby_gap
+        self.pad_x = pad_x
+        self.pad_y = pad_y
+        self.line_spacing = 1.0         # 行距倍数(1.0=默认, 可调)
+
+        self.text = ''
+        self.boxes = []
+        self.style_ranges = []
+        self.layout = None
+        self.width = 0
+
+        self._drawn = {}                # 行号 -> item id 列表
+        self._sel = None                # (start, end) 显示偏移
+        self._cursor = None             # 同步游标偏移
+        self._img_cur = None            # 临时高亮的图片偏移
+        self._anchor = None             # 拖拽锚点
+        self._drag = False
+        self._prog_token = 0            # 分块排版令牌: 新一次重排作废未跑完的旧生成器
+        self._image_at = {}             # 偏移 -> 图片记录
+        self.scrollbar = None           # 可选: 外部滚动条(用于转发 yscrollcommand)
+        # 注: 图片开窗即解码, 不用按需回调
+
+        canvas.config(bg=theme.bg, highlightthickness=0, bd=0)
+
+    # ---------- 内容 ----------
+    def set_content(self, text: str, boxes, style_ranges=(), images=None, do_relayout=True):
+        """text: 显示文本; boxes: InlineBox 列表; images: {offset: {'photo','w','h','src'}}
+        do_relayout=False 时交给调用方分块排版(边排边显示)"""
+        self.text = text
+        self.boxes = list(boxes)
+        self.style_ranges = list(style_ranges)
+        self._image_at = dict(images or {})
+        self._sel = None
+        self._cursor = None
+        self._img_cur = None
+        self._anchor = None
+        self._sync_image_boxes()
+        if do_relayout:
+            self.relayout()
+
+    def apply_layout(self, layout, incremental=False):
+        """用给定排版结果刷新画布(分块排版时逐块调用: 边排边显示)。
+        incremental=True: 分块追加时复用已画行。Line 一旦 append 进 lines 就不再变动,
+        所以已画行的坐标/内容都是最终的, 只需补画新进入视口的行(repaint 幂等),
+        不必每块 _clear_items+全量重画(45k字/23块实测省约120ms)。
+        一次性换版面(切章/换宽度/缓存命中)必须用默认的全量路径。"""
+        self.layout = layout
+        try:
+            self.canvas.configure(scrollregion=(0, 0, self.width, layout.total_height))
+        except tk.TclError:
+            pass
+        if not incremental:
+            self._clear_items()
+        self.repaint()
+        self._paint_overlays()
+
+    def set_images(self, images, on_layout_ready=None):
+        """图片异步解码完成后补进来。尺寸变了要重排(影响断行), 否则只重画那一行。
+        on_layout_ready: 版面最终就绪(重排跑完或无需重排)时回调, 供调用方刷新版面缓存。
+        返回 True 表示已绘制(或已重排); False 表示版面还没建好(调用方稍后补绘一次)。"""
+        changed = False
+        for off, rec in (images or {}).items():
+            self._image_at[off] = rec
+            w = float(rec.get('w') or 0)
+            h = float(rec.get('h') or 0)
+            for b in self.boxes:
+                if b.kind == 'image' and b.offset == off:
+                    if abs(b.width - w) > 0.5 or abs(b.height - h) > 0.5:
+                        b.width = w
+                        b.height = h
+                        changed = True
+                    break
+        if changed:
+            self.relayout_progressive(on_layout_ready)
+            return True
+        if self.layout is None:
+            return False
+        handled = False
+        for off in (images or {}):
+            li = self.layout.line_of_offset(off)
+            if li >= 0:
+                # 视口内的行立即重画; 视口外的行只更新记录(滚入时按新图绘制) 不建离屏 item
+                if li in self._drawn:
+                    self._repaint_line(li)
+                handled = True
+        if on_layout_ready is not None:
+            on_layout_ready(self.layout)
+        return handled
+
+    def clear_images(self, relayout=True):
+        """清掉图片(切章/关窗时调用)。"""
+        self._image_at.clear()
+        for b in self.boxes:
+            if b.kind == 'image':
+                b.width = 0.0
+                b.height = 0.0
+        if relayout and self.layout is not None:
+            self.relayout()
+
+    def _sync_image_boxes(self):
+        """图片盒子的尺寸跟随图片记录(占位图/真图)。"""
+        for b in self.boxes:
+            if b.kind != 'image':
+                continue
+            rec = self._image_at.get(b.offset)
+            if rec:
+                b.width = float(rec.get('w') or 0)
+                b.height = float(rec.get('h') or 0)
+
+    # ---------- 排版 ----------
+    def _resolve_width(self, width=None):
+        """解析排版宽度: 显式宽度 > 上次有效宽度 > 画布实测 > 600。
+        画布未映射时 winfo_width() 返回 1, 按 1px 排会排成"每行一个字"(大章节会白排几万行);
+        优先沿用上次有效宽度, 也让图片解码回调触发的重排与正文排版保持同一宽度(不会来回抖)。"""
+        try:
+            w = float(width or 0)
+        except (TypeError, ValueError):
+            w = 0.0
+        if w <= 1:
+            try:
+                w = float(self.width or 0)
+            except (TypeError, ValueError):
+                w = 0.0
+        if w <= 1:
+            try:
+                w = float(self.canvas.winfo_width() or 0)
+            except tk.TclError:
+                w = 0.0
+        if w <= 1:
+            w = 600.0
+        return w
+
+    def relayout(self, width=None):
+        self.width = self._resolve_width(width)
+        # 注音盒子的宽度是按旧字体量出来的: 重排前清掉, 让引擎用当前字体重量
+        for b in self.boxes:
+            if b.kind == 'ruby':
+                b.base_width = b.rt_width = b.rt_height = 0.0
+                b.width = 0.0
+        self.layout = self.engine.layout(
+            self.text, boxes=self.boxes, style_ranges=self.style_ranges,
+            width=self.width, default_style='base', rt_style='rt',
+            ruby_gap=self.ruby_gap, pad_x=self.pad_x, pad_y=self.pad_y,
+            line_spacing=self.line_spacing)
+        self.canvas.configure(scrollregion=(0, 0, self.width, self.layout.total_height))
+        self._clear_items()
+        self.repaint()
+        self._paint_overlays()
+
+    def relayout_progressive(self, on_layout_ready=None, width=None):
+        """分块重排(边排边显示): 每排一段就刷新一次画布, 段间让出事件循环。
+        大章节真图解码到位后触发的重排若一次性跑完会冻住UI约1秒, 走这里逐段补。
+        新一次重排会作废未跑完的旧生成器(令牌比对), 避免多次解码回调互相叠加。
+        on_layout_ready: 最终版面就绪时回调(带 Layout)。"""
+        self.width = self._resolve_width(width)
+        self._prog_token += 1
+        token = self._prog_token
+        self._clear_items()  # 新一轮排版: 旧版面的 item 坐标可能已失效, 先清空再逐块增量补画
+        try:
+            gen = self.engine.layout_iter(
+                self.text, boxes=self.boxes, style_ranges=self.style_ranges,
+                width=self.width, default_style='base', rt_style='rt',
+                ruby_gap=self.ruby_gap, pad_x=self.pad_x, pad_y=self.pad_y,
+                line_spacing=self.line_spacing)
+        except Exception:
+            self.relayout()
+            if on_layout_ready is not None:
+                on_layout_ready(self.layout)
+            return
+        lines = []
+
+        def step():
+            nonlocal lines
+            if token != self._prog_token:
+                return  # 已被更新的重排取代
+            try:
+                lines = next(gen)  # 生成器每段yield累计行表(同一list对象), 必须保留引用
+            except StopIteration:
+                lay = self.engine.merge(list(lines), self.width, pad_x=self.pad_x)
+                self.apply_layout(lay, incremental=True)
+                if on_layout_ready is not None:
+                    on_layout_ready(lay)
+                return
+            except Exception:
+                self.relayout()
+                if on_layout_ready is not None:
+                    on_layout_ready(self.layout)
+                return
+            self.apply_layout(self.engine.merge(list(lines), self.width, pad_x=self.pad_x),
+                              incremental=True)
+            try:
+                self.canvas.after(0, step)
+            except tk.TclError:
+                pass
+
+        step()
+
+    def set_theme(self, theme: ReaderTheme):
+        """换配色: 不重排, 只按标签改 item 颜色(避免闪烁)。
+
+        注意: 必须按"item 类型"分组打标签再批量改。
+        若把不同类型的 item 混在一个标签里, itemconfigure 会报 unknown option
+        (例如 image item 没有 -fill 选项), 换主题就会抛异常。
+        """
+        self.theme = theme
+        for fn in (lambda: self.canvas.config(bg=theme.bg),
+                   lambda: self.canvas.itemconfigure(self.TAG_BASE, fill=theme.fg),
+                   lambda: self.canvas.itemconfigure(self.TAG_RT, fill=theme.rt_fg),
+                   lambda: self.canvas.itemconfigure(self.TAG_RULE, fill=theme.rt_fg),
+                   lambda: self.canvas.itemconfigure(self.TAG_PH, fill=theme.img_bg)):
+            try:
+                fn()
+            except tk.TclError:
+                pass
+        self._paint_overlays()
+
+    # ---------- 绘制(虚拟化) ----------
+    def _visible_lines(self):
+        h = self.canvas.winfo_height() or 400
+        top = self.canvas.canvasy(0)
+        bottom = self.canvas.canvasy(h)
+        return self.layout.visible_range(top, bottom) if self.layout else (0, -1)
+
+    def repaint(self):
+        """把视口内的行画出来, 把视口外的行 item 删掉。"""
+        if not self.layout:
+            return
+        lo, hi = self._visible_lines()
+        if hi < lo:
+            return
+        for li in list(self._drawn.keys()):
+            if li < lo or li > hi:
+                self._unpaint_line(li)
+        for li in range(lo, hi + 1):
+            if li not in self._drawn:
+                self._paint_line(li)
+
+    def _clear_items(self):
+        for li in list(self._drawn.keys()):
+            self._unpaint_line(li)
+        self._drawn.clear()
+
+    def _unpaint_line(self, li):
+        ids = self._drawn.pop(li, None)
+        if not ids:
+            return
+        try:
+            self.canvas.delete(*ids)
+        except tk.TclError:
+            pass
+
+    def _repaint_line(self, li):
+        if li not in self._drawn:  # 视口外的行没有 item 可更新: 滚入时按最新记录绘制
+            return
+        self._unpaint_line(li)
+        self._paint_line(li)
+
+    def _paint_line(self, li):
+        if not self.layout or li < 0 or li >= len(self.layout.lines):
+            return
+        line = self.layout.lines[li]
+        ids = []
+        # 连续的同样式文本合并成一个 item:
+        # 排版层按词/字切分(为了精确命中), 绘制层合并回整段, 否则一行中文会产生几十个 item
+        buf_text = []
+        buf_x = 0.0
+        buf_style = None
+
+        def _flush():
+            nonlocal buf_text, buf_x, buf_style
+            if not buf_text:
+                return
+            try:
+                ids.append(self.canvas.create_text(
+                    buf_x, line.baseline, text=''.join(buf_text), anchor='sw',
+                    fill=self.theme.fg, font=self.fonts.get(buf_style, self.fonts['base']),
+                    tags=(self.TAG_BASE,)))
+            except tk.TclError:
+                pass
+            buf_text = []
+            buf_style = None
+
+        for cell in line.cells:
+            try:
+                if cell.kind == 'text':
+                    if not cell.text:
+                        continue
+                    if buf_style is not None and cell.style != buf_style:
+                        _flush()
+                    if not buf_text:
+                        buf_x = cell.x
+                        buf_style = cell.style
+                    buf_text.append(cell.text)
+                    continue
+                _flush()
+            except tk.TclError:
+                continue
+            try:
+                if cell.kind == 'box':
+                    b = cell.box
+                    if b is None:
+                        continue
+                    if b.kind == 'ruby':
+                        base_x = cell.x + (cell.width - b.base_width) / 2.0
+                        rt_x = cell.x + (cell.width - b.rt_width) / 2.0
+                        if b.base_text:
+                            ids.append(self.canvas.create_text(
+                                base_x, line.baseline, text=b.base_text, anchor='sw',
+                                fill=self.theme.fg, font=self.fonts['base'],
+                                tags=(self.TAG_BASE,)))
+                        if b.rt_text:
+                            ids.append(self.canvas.create_text(
+                                rt_x, cell.rt_baseline, text=b.rt_text, anchor='sw',
+                                fill=self.theme.rt_fg, font=self.fonts['rt'],
+                                tags=(self.TAG_RT,)))
+                    elif b.kind == 'hr':
+                        # 分隔线: 按行高居中画一条横线(换主题时按 TAG_RULE 改颜色)
+                        cy = (cell.top + cell.bottom) / 2.0
+                        ids.append(self.canvas.create_line(
+                            cell.x, cy, cell.x + cell.width, cy,
+                            fill=self.theme.rt_fg, width=1,
+                            tags=(self.TAG_RULE,)))
+                    else:
+                        rec = self._image_at.get(cell.start)
+                        photo = rec.get('photo') if rec else None
+                        if photo is None:
+                            ids.append(self.canvas.create_rectangle(
+                                cell.x, cell.top, cell.x + cell.width, cell.bottom,
+                                fill=self.theme.img_bg, outline='',
+                                tags=(self.TAG_PH,)))
+                        else:
+                            cy = (cell.top + cell.bottom) / 2.0
+                            ids.append(self.canvas.create_image(
+                                cell.x, cy, image=photo, anchor='w',
+                                tags=(self.TAG_IMG,)))
+            except tk.TclError:
+                continue
+        _flush()
+        self._drawn[li] = ids
+
+    # ---------- 选区 / 游标 / 高亮 ----------
+    def selection(self):
+        return self._sel
+
+    def set_selection(self, start, end):
+        if start is None or end is None:
+            self._sel = None
+        else:
+            s, e = sorted((int(start), int(end)))
+            self._sel = (s, e) if e > s else None
+        self._cursor = None
+        self._paint_overlays()
+        return self._sel
+
+    def set_cursor(self, offset):
+        """同步游标(源码驱动时在阅读窗标出对应位置)。"""
+        self._cursor = int(offset) if offset is not None else None
+        self._sel = None
+        self._paint_overlays()
+
+    def clear_cursor(self):
+        self._cursor = None
+        self._paint_overlays()
+
+    def highlight_image(self, offset):
+        """临时高亮某张图(对应旧的 reader_img_cur 标签)。"""
+        self._img_cur = int(offset) if offset is not None else None
+        self._paint_overlays()
+
+    def _paint_overlays(self):
+        """重画选区/游标/图片高亮(矩形放在文字下层)。"""
+        for tag in (self.TAG_SEL, self.TAG_CUR, self.TAG_IMGCUR):
+            try:
+                self.canvas.delete(tag)
+            except tk.TclError:
+                pass
+        if not self.layout:
+            return
+        if self._sel:
+            for (x, y, w, h) in self.layout.rects_for_range(self._sel[0], self._sel[1]):
+                try:
+                    self.canvas.create_rectangle(x, y, x + w, y + h, fill=self.theme.sel_bg,
+                                                 outline='', tags=(self.TAG_SEL,))
+                except tk.TclError:
+                    continue
+        if self._cursor is not None:
+            for (x, y, w, h) in self.layout.rects_for_range(self._cursor, self._cursor + 1):
+                try:
+                    self.canvas.create_rectangle(x, y, x + w, y + h, fill=self.theme.cur_bg,
+                                                 outline='', tags=(self.TAG_CUR,))
+                except tk.TclError:
+                    continue
+        if self._img_cur is not None:
+            cell = self._image_cell(self._img_cur)
+            if cell is not None:
+                try:
+                    self.canvas.create_rectangle(cell.x, cell.top,
+                                                 cell.x + cell.width, cell.bottom,
+                                                 fill=self.theme.img_cur_bg, outline='',
+                                                 tags=(self.TAG_IMGCUR,))
+                except tk.TclError:
+                    pass
+        for tag in (self.TAG_SEL, self.TAG_CUR, self.TAG_IMGCUR):
+            try:
+                self.canvas.tag_lower(tag)
+            except tk.TclError:
+                pass
+
+    def _image_cell(self, offset):
+        if not self.layout:
+            return None
+        li = self.layout.line_of_offset(offset)
+        if li < 0:
+            return None
+        for cell in self.layout.lines[li].cells:
+            if cell.kind == 'box' and cell.box is not None and cell.box.kind == 'image' \
+                    and cell.start == offset:
+                return cell
+        return None
+
+    # ---------- 命中 ----------
+    def hit(self, x, y):
+        """控件坐标(视口相对) -> (显示偏移, 命中的 cell)。
+
+        排版几何用的是画布坐标(滚出屏幕的行坐标依然很大), 事件给的是视口坐标:
+        必须先换算, 否则一滚动点击就整体错开 canvasy(0) 那么多(点击同步"差一点"的根因)。
+        """
+        if not self.layout:
+            return (0, None)
+        try:
+            cx = self.canvas.canvasx(x)
+            cy = self.canvas.canvasy(y)
+        except tk.TclError:
+            cx, cy = x, y
+        off = self.layout.offset_at(cx, cy)
+        cell = self.layout.cell_at(cx, cy)
+        return (off, cell)
+
+    # ---------- 交互 ----------
+    def on_press(self, x, y):
+        if not self.layout:
+            return None
+        off, cell = self.hit(x, y)
+        self._anchor = off
+        self._drag = False
+        self.set_selection(off, off)
+        return (off, cell)
+
+    def on_drag(self, x, y):
+        if not self.layout or self._anchor is None:
+            return None
+        off, cell = self.hit(x, y)
+        self._drag = True
+        self.set_selection(self._anchor, off)
+        return (off, cell)
+
+    def on_release(self, x, y):
+        """松开: 用 按下点->松开点 定稿选区, 不依赖拖拽途中是否收到Motion事件
+        (Motion丢失或被别的绑定吞掉时, 只靠Motion累积会让选区退回单字符)"""
+        off, cell = self.hit(x, y) if self.layout else (0, None)
+        if self.layout and self._anchor is not None and off is not None:
+            self.set_selection(self._anchor, off)
+        self._anchor = None
+        return (off, cell)
+
+    # ---------- 滚动 ----------
+    def scroll_lines(self, n):
+        try:
+            self.canvas.yview_scroll(n, 'units')
+        except tk.TclError:
+            pass
+
+    def scroll_pages(self, n):
+        try:
+            self.canvas.yview_scroll(n, 'pages')
+        except tk.TclError:
+            pass
+
+    def scroll_to_offset(self, offset):
+        """把某个显示偏移滚到视口顶部附近。"""
+        if not self.layout or self.layout.total_height <= 0:
+            return
+        y = self.layout.offset_y(offset)
+        h = self.canvas.winfo_height() or 400
+        frac = max(0.0, (y - h * 0.1) / max(1.0, self.layout.total_height))
+        try:
+            self.canvas.yview_moveto(min(1.0, frac))
+        except tk.TclError:
+            pass
+
+    def see_offset(self, offset):
+        """最小滚动: 让该偏移刚好进入视口(对应 Text 的 see)。"""
+        if not self.layout or self.layout.total_height <= 0:
+            return
+        h = self.canvas.winfo_height() or 400
+        y = self.layout.offset_y(offset)
+        top = self.canvas.canvasy(0)
+        bottom = top + h
+        if y < top:
+            self.scroll_to_offset(offset)
+        elif y > bottom - 20:
+            try:
+                frac = max(0.0, (y - h + 20) / max(1.0, self.layout.total_height))
+                self.canvas.yview_moveto(min(1.0, frac))
+            except tk.TclError:
+                pass
+
+    def top_offset(self):
+        """视口顶部对应的显示偏移。"""
+        if not self.layout:
+            return 0
+        li = self.layout.line_index_at_y(self.canvas.canvasy(0))
+        return self.layout.lines[li].start if li >= 0 else 0
+
+    def on_yscroll(self, first, last):
+        """Canvas yscrollcommand 回调: 转发给滚动条, 并在滚动后补画视口内的行。"""
+        if self.scrollbar is not None:
+            try:
+                self.scrollbar.set(first, last)
+            except tk.TclError:
+                pass
+        try:
+            self.canvas.after_idle(self.repaint)
+        except tk.TclError:
+            pass
 
 
 class ClassList:
@@ -227,7 +1154,7 @@ class ClassList:
             logger.warning(f"复制图片到剪贴板失败: {e}")
             return False, str(e)
 
-    def __init__(self, root, epub_path, get_temp, set_temp, append_temp, workers_cfg='Auto', win_size=None, text_search_terms=None, style_filter_terms=None, config_file=None, text_search_history=None, style_filter_history=None, tag_menu_terms=None, replace_history=None, search_state=None):
+    def __init__(self, root, epub_path, get_temp, set_temp, append_temp, workers_cfg='Auto', win_size=None, text_search_terms=None, style_filter_terms=None, config_file=None, text_search_history=None, style_filter_history=None, tag_menu_terms=None, replace_history=None, search_state=None, reader_settings=None):
         self.root, self.epub_path = root, epub_path
         self.get_temp_style_content, self.set_temp_style_content, self.append_temp_style_content = get_temp, set_temp, append_temp
         self.workers_cfg = workers_cfg
@@ -241,8 +1168,22 @@ class ClassList:
         self.replace_history = replace_history if replace_history is not None else []  # 替换框独立历史
         # 搜索状态记忆: 替换模式开关 + 全局匹配勾选 (与主程序共享同一dict 勾选变化即时回传 供同会话重开与关窗落盘)
         self._persist_search_state = search_state if search_state is not None else {'replace_mode': False, 'global_match': False, 'toc_mode': 'collapsed', 'chapter_only': False}
+        # 阅读模式设置由主程序持有共享dict 改主题/字号即时回传 关主窗随AppSettings一并落盘
+        self._reader_settings = reader_settings if reader_settings is not None else {'reader_mode': False, 'theme': 'light', 'size': 12, 'font': '宋体',
+                                                                                     'layout': 'float', 'spacing': 1.0, 'img_ratio': 0.8}
+        self._reader_settings.setdefault('reader_mode', False)
+        self._reader_settings.setdefault('theme', 'light')
+        self._reader_settings.setdefault('size', 12)
+        self._reader_settings.setdefault('font', '宋体')
+        self._reader_settings.setdefault('layout', 'float')
+        self._reader_settings.setdefault('spacing', 1.0)
+        self._reader_settings.setdefault('img_ratio', 0.8)  # 阅读窗图片高度占阅读窗高度的比例
+        # 'pinned' 不预置: 缺失表示用户从未手动切换过 → 弹窗态默认置顶, 停靠态默认不置顶;
+        # 一旦用户点过置顶按钮就写入共享值, 两种形态与重开都按这次选择(不再强制点亮)
         # 关窗对比基线: 历史/状态相对本次打开无实际变化时关窗不写文件(载入的既有历史不算变化)
         self._hist_state_snapshot = (list(self.text_search_history), list(self.replace_history), dict(self._persist_search_state))
+        self._reader_state_snapshot = dict(self._reader_settings)
+        self._dock_state_snapshot = self.win_size._states.get('class_list_docked')  # 主窗形态关窗基线: 没变就不写盘
         # 双击标签快速换种的备选标签列表(JSON持久化于[ClassListState].tag_terms) 默认h3/p/span
         self.tag_menu_terms = list(tag_menu_terms) if tag_menu_terms else ['h3', 'p', 'span']
         self.config_file = config_file
@@ -266,12 +1207,14 @@ class ClassList:
         self._ppm_pending = set()
         self._ppm_waiters = {}
         self._ppm_done = []  # 后台解码完成待UI线程执行的重绘回调 (禁止后台直接触Tk)
+        self._ppm_drain = {}  # 宿主窗口 -> 轮询链是否在跑 (防止解码回调堆在队列里没人执行)
         self._ppm_lock = self._img_cache.lock  # 共享缓存锁; pending/waiters仍本实例私有
         self._decode_pool = ThreadPoolExecutor(max_workers=2)  # 首图/切图按需解码 与批量预热池分离
         self._warm_pool = ThreadPoolExecutor(max_workers=max(2, min(8, (os.cpu_count() or 4) - 1)))  # 全实例共享: 预览窗反复开关不再各自泄漏线程
         self._img_warm_shared = self._img_cache.warm
         self._warm_specs_shared = set()  # 预热规格按窗建: 上次关窗中断的预热不会被误判已完成
         self._img_dims_shared = self._img_cache.dims
+        self._img_alpha_shared = self._img_cache.alpha  # 图片是否含透明像素(只读文件头判定)
         self._img_mode_mem = "fitwin"  # 图片浮窗 适配窗口/100% 显示模式记忆(仅内存 不写配置 重启回默认)
         self._meta_cache = {}  # OPF/spine/封面/阅读序等只读元数据缓存 由_epub_cache_sig自动失效
         self._dragging = False # 拖入拖出 互斥锁
@@ -543,15 +1486,17 @@ class ClassList:
                 self._replace_boxes.remove(w)
 
     def save_search_box_only(self):
-        """局部保存: 仅更新[ClassListState]段与search_cfg_editor窗口尺寸"""
+        """局部保存: 仅更新[ClassListState]/[ReaderSettings]段与search_cfg_editor窗口尺寸"""
         if not self.config_file: return
         try:
             raw = self.config_file.read_text('utf-8')
             pre, sep, rules = raw.partition('[RegexRules]')  # 正则段由regex_manager管理 原样切出
             cfg = configparser.ConfigParser(interpolation=None)
             cfg.read_string(pre)
+            if 'WinSize' not in cfg: cfg.add_section('WinSize')
+            # 主窗停靠形态随局部保存落盘: 关闭时已按实际形态修正内存值, 重开不再读磁盘旧值
+            cfg['WinSize']['class_list_docked'] = '1' if self.win_size._states.get('class_list_docked') == '1' else '0'
             if geom := self.win_size._states.get('search_cfg_editor'):
-                if 'WinSize' not in cfg: cfg.add_section('WinSize')
                 cfg['WinSize']['search_cfg_editor'] = geom
             _ps = getattr(self, '_persist_search_state', {})
             cfg['ClassListState'] = {'text_terms': self.write_terms(self.text_search_terms),
@@ -564,6 +1509,15 @@ class ClassList:
                                      'global_match': '1' if _ps.get('global_match') else '0',
                                      'toc_mode': _ps.get('toc_mode') or 'collapsed',
                                      'image_scope': 'chapter' if _ps.get('chapter_only') else 'global'}
+            _rs = getattr(self, '_reader_settings', {})
+            _pv = _rs.get('pinned')  # 缺失(用户从未切换)= '' 空值, 载入时据此恢复"未设置"状态(弹窗态默认置顶)
+            cfg['ReaderSettings'] = {'reader_mode': '1' if _rs.get('reader_mode') else '0',
+                                     'theme': _rs.get('theme') or 'light',
+                                     'size': str(int(_rs.get('size') or 12)),
+                                     'font': _rs.get('font') or '宋体',
+                                     'layout': _rs.get('layout') if _rs.get('layout') in ('float', 'docked') else 'float',
+                                     'img_ratio': f"{float(_rs.get('img_ratio', 0.8) or 0.8):g}",
+                                     'pinned': '' if _pv is None else ('1' if _pv else '0')}
             import io
             with io.StringIO() as buf:
                 cfg.write(buf)
@@ -581,10 +1535,15 @@ class ClassList:
         """关class窗口局部保存: 仅当搜索/替换历史或全局匹配/替换模式状态相对本次打开时有变化才写文件 无变化静默跳过"""
         ps = self._persist_search_state
         base_h, base_r, base_s = self._hist_state_snapshot
+        rs = getattr(self, '_reader_settings', {})
         if (self.text_search_history == base_h and self.replace_history == base_r
                 and ps.get('replace_mode') == base_s.get('replace_mode') and ps.get('global_match') == base_s.get('global_match')
                 and ps.get('toc_mode') == base_s.get('toc_mode')
-                and ps.get('chapter_only') == base_s.get('chapter_only')):
+                and ps.get('chapter_only') == base_s.get('chapter_only')
+                # 双向比较: pinned 未设置(键缺失)→用户点过置顶(新增键)也算变化, 只遍历快照键会漏掉这种新增
+                and dict(rs) == dict(getattr(self, '_reader_state_snapshot', {}))
+                # 主窗停靠形态变化(手动停/弹, 或阅读窗让位后按弹出态关闭)也要落盘
+                and self.win_size._states.get('class_list_docked') == getattr(self, '_dock_state_snapshot', None)):
             return
         self.save_search_box_only()
 
@@ -693,8 +1652,10 @@ class ClassList:
         cw = tk.Toplevel(self.root)
         self._cw = cw  # 供自定义搜索对话框等定位父窗口
         cw.title("html内样式收集分析")
+        _closing = {'on': False}  # 本实例开始关闭: 预览窗遗留回调一律空转(预览窗不随class窗销毁)
         def on_class_list_close():
-            if not cw.winfo_exists(): return  # 防重复关闭/悬空回调
+            if not cw.winfo_exists() or _closing['on']: return  # 防重复关闭/悬空回调
+            _closing['on'] = True
             self._running = False
             # 显式摘除历史删除登记: 下面会递归unbind('<Destroy>') 注销回调不再触发, 否则全局表会持有已销毁combobox
             for _combo in (list(getattr(self, '_search_boxes', [])) + list(getattr(self, '_replace_boxes', []))
@@ -731,17 +1692,25 @@ class ClassList:
             except Exception:
                 logger.warning("cw.unbind('<Destroy>') 失败")
             # 防销毁报"can't delete Tcl command"先清空全部_tclCommands让Misc.destroy跳过重复删除
-            def clear_tcl_commands_recursive(widget):
-                for child in list(widget.children.values()):
-                    clear_tcl_commands_recursive(child)
-                cmds = getattr(widget, '_tclCommands', None)
-                if cmds:
-                    for name in cmds:
-                        try: widget.tk.deletecommand(name)
-                        except tk.TclError: pass
-                    widget._tclCommands = None
-            clear_tcl_commands_recursive(cw)
-            self.save_history_state_only()  # 关窗局部保存: 仅当有搜索/替换历史或状态变化时写入(独立info日志)
+            _clear_tcl_commands(cw)
+            # 摘掉本实例在预览窗/阅读窗上遗留的绑定与定时器: 预览窗不随class窗销毁,
+            # 不解绑会在关闭→重开后拿已销毁的cw触发_set_dock/_show_reader(偶发卡死的交互路径)
+            try:
+                if _cleanup := getattr(self, '_reader_cleanup', None): _cleanup()
+            except Exception: pass
+            self._reader_cleanup = None  # 不留给下次打开的实例(其自身会在开预览时重新登记)
+            _pw = _dock.get('win')
+            for _seq, _cid in (list(zip(('<Configure>', '<Map>'), _dock.get('max_ids') or []))
+                               + list(zip(('<Map>', '<Unmap>'), _dock.get('layer_ids') or []))
+                               + [('<Configure>', _dock.get('cid')), ('<Destroy>', _dock.get('destroy_cid'))]):
+                try:
+                    if _pw is not None and _pw.winfo_exists() and _cid is not None: _pw.unbind(_seq, _cid)
+                except Exception: pass
+            _dock.update({'max_ids': [], 'layer_ids': [], 'cid': None, 'destroy_cid': None})
+            # 按关闭瞬间的实际形态修正记忆: 阅读窗停靠/预览最大化造成的"临时弹出", 用户看到的就是弹出框,
+            # 不清掉则重开会自动停靠→自动开预览→自动开停靠阅读窗
+            self.win_size._states['class_list_docked'] = '1' if _dock["on"] else '0'
+            self.save_history_state_only()  # 关窗局部保存: 历史/阅读设置/主窗形态有变化才写没变化静默跳过
             # 线程池回收: 反复开关class列表时不再累积非守护线程(否则线程卡在等待/资源耗尽表现为无响应)
             for _pool in (getattr(self, '_decode_pool', None), getattr(self, '_warm_pool', None)):
                 try:
@@ -772,10 +1741,31 @@ class ClassList:
         cw.protocol("WM_DELETE_WINDOW", on_class_list_close)
         # ===== 停靠: 点"文件列表"→贴靠预览窗右侧(无标题栏,随预览窗移动/缩放), 状态随[WinSize]落盘 =====
         _dock = {"on": str(self.win_size._states.get('class_list_docked') or '0') == '1',
-                 "win": None, "cid": None, "geom": None, "w": 600,
+                 "win": None, "cid": None, "geom": None, "w": 600, "reserved": 0,
                  "style": _win_get_style(cw)}  # 原始窗口样式: 脱离停靠后还原系统边框
+        # 阅读窗停靠占用标记(深层阅读窗代码更新, _set_dock/_place_docked 同层读取):
+        # active=阅读窗正占用预览窗右缘; main_geom=让位前主窗独立形态的几何(关闭阅读窗后恢复用);
+        # win=停靠态阅读窗本身(阅读窗建/销毁时同步, 供外层贴合/置顶逻辑取用; 阅读窗变量是预览函数的局部变量, 外层看不到)
+        _reader_dock = {"active": False, "main_geom": None, "win": None, "owner": None,
+                        "float": None, "float_pin": False}  # float=弹出态阅读浮窗, float_pin=其置顶态(同样跨作用域共享)
         rec = self.win_size.setup(cw, "class_list_main", f"600x480+{self.root.winfo_x()+30}+{self.root.winfo_y()+30}", mode='cascade')
-        cw.bind('<Configure>', lambda e: None if _dock["on"] else rec(e), add='+')  # 停靠中的几何不覆盖记忆
+        _main_rec = {'after': None}
+        def _rec_main_geom(e=None):
+            """主窗几何落盘: 停靠中的形态不写; 阅读窗停靠占用右缘期间(让位/弹出形态)也不写,
+            避免让位期间的临时位置覆盖用户记忆坐标。防抖回调在触发时刻再校验一次"""
+            if _dock["on"] or _reader_dock.get('active'): return
+            if _main_rec['after'] is not None:
+                try: cw.after_cancel(_main_rec['after'])
+                except Exception: pass
+            def _do():
+                _main_rec['after'] = None
+                if _dock["on"] or _reader_dock.get('active'): return
+                try:
+                    g = cw.geometry()
+                except Exception: return
+                if self.win_size: self.win_size._states['class_list_main'] = g
+            _main_rec['after'] = cw.after(500, _do)
+        cw.bind('<Configure>', _rec_main_geom, add='+')  # 停靠中的几何不覆盖记忆
         # 经典PanedWindow: ttk主题分隔条固定5px且改不动; 这里用2px但底色取主题面板色,
         # 分隔条视觉上完全消失(不再有深灰线条突出到工具栏), 2px仍可拖动
         try: _pane_bg = ttk.Style().lookup('TFrame', 'background') or '#F0F0F0'
@@ -820,11 +1810,16 @@ class ClassList:
         main_pin = {"on": False}
         main_pin_btn = tk.Label(lf_top, text="置顶", bg="#F0F0F0", fg="#555555", padx=4, cursor="hand2")
         def _toggle_main_pin(_e=None):
-            """置顶: 主窗口与最近预览窗一起切(独立/停靠一致), 状态始终跟按钮一致"""
+            """置顶: 主窗自身独立切换, 点亮即提到最前(与代码窗/阅读区的置顶互不牵连, 可自由切换谁在前)"""
             _float_pin_toggle(cw, main_pin, "on", main_pin_btn)
             _apply_top_pair()
+            _apply_z_order('main')  # 点亮→提到置顶层最前; 熄灭→停靠形态下带内纠偏回预览窗之上
         main_pin_btn.bind("<Button-1>", _toggle_main_pin)
         main_pin_btn.pack(side="left", padx=(3, 0))
+        # 点击主窗: 只有主窗自身点亮置顶时才提到置顶层最前(点亮即提级的自然延伸, 用户可点回前面);
+        # 未点亮置顶时一律不动层级, 由系统正常前置(到不了置顶层, 绝不会越过置顶的阅读区)
+        for _seq in ("<Button-1>", "<FocusIn>"):
+            cw.bind(_seq, lambda _e: _apply_z_order('main'), add="+")
         # 停靠开关: 悬停变蓝提示可点, 点击切换停靠(停靠后窗口内容/状态不变, 只是贴到预览窗右侧)
         lbl_files.bind('<Enter>', lambda _e: lbl_files.config(fg="#0066CC", cursor="hand2"))
         lbl_files.bind('<Leave>', lambda _e: lbl_files.config(fg=_lbl_fg, cursor=""))
@@ -875,6 +1870,7 @@ class ClassList:
 
         def _place_docked(_e=None):
             """贴到预览窗右侧可见边界: 顶对齐标题栏、底对齐可见窗框(客户区对齐会上下各差一截)"""
+            if _closing['on'] or not cw.winfo_exists(): return
             w = _dock["win"]
             if not (_dock["on"] and w is not None and w.winfo_exists()): return
             try:
@@ -882,12 +1878,15 @@ class ClassList:
                 if ww <= 1 or wh <= 1: return
                 if (ww, wh) != (_dock_geo["w"], _dock_geo["h"]):  # 尺寸变了才重量一次外框偏差
                     _refresh_dock_geo(w)
-                # 水平用客户区右缘再压1px: 完全盖住可见边框列, 拖动时少闪背景
-                x = w.winfo_rootx() + ww - 1
+                # 水平从客户区右缘再右移1px: DWM可见边界比客户区宽1px, 压不足会残留一条分割线
+                # reserved: 阅读窗贴在同位置时主窗整体右移, 让阅读窗占据预览窗右缘(两者并列不重叠)
+                _rsv = int(_dock.get("reserved") or 0) if _dock.get("reserved_for") == str(w) else 0
+                x = w.winfo_rootx() + ww + _rsv
                 y = w.winfo_rooty() + _dock_geo["tp"]
                 h = wh + _dock_geo["bh"]  # 底边与预览窗外框对齐(多压1px会低一像素)
                 dw = max(300, _dock['w'])
                 # 不再夹回屏内: 停靠窗要跟着预览窗走, 预览窗拖出屏幕时允许一起超出(夹回去会盖住预览窗)
+                # 这里只算位置: 层级由_apply_z_order统一维护, 跟随回调不再动z序(否则会互相覆盖)
                 if (cw.winfo_rootx(), cw.winfo_rooty(), cw.winfo_width(), cw.winfo_height()) != (x, y, dw, h):
                     cw.geometry(f"{dw}x{h}+{x}+{y}")
             except Exception: pass
@@ -902,6 +1901,7 @@ class ClassList:
         def _on_preview_max(_e=None, w=None):
             """预览窗最大化: 主窗口脱离停靠恢复独立形态; 缩回: 若之前是停靠态则自动回停靠。
             置顶状态不动: 完全沿用内存里主窗口的置顶记忆"""
+            if _closing['on'] or not cw.winfo_exists(): return
             w = w or _dock["win"]
             if w is None or not w.winfo_exists(): return
             try: maxed = _preview_maxed(w)
@@ -909,38 +1909,90 @@ class ClassList:
             if maxed and _dock["on"]:
                 _dock["was_docked"] = True           # 记住"最大化前是停靠态"
                 _set_dock(False, keep_state=True)    # 独立形态, 但记忆仍是1
-            elif not maxed and _dock.get("was_docked") and not _dock["on"]:
+            elif not maxed and _dock.get("was_docked") and not _dock["on"] \
+                    and int(_dock.get("reader_suspend_count", 0)) == 0:
                 _dock["was_docked"] = False
-                _set_dock(True)                      # 缩回后自动停靠(之前没停靠过不会进这里)
+                _set_dock(True)                      # 缩回后自动停靠(之前没停靠过不会进这里; 阅读窗占位时不抢)
 
-        def _layer_pair(w):
-            """停靠对: 点击任一方 → 两个一起前置(都不被其他窗口覆盖); 不改置顶状态"""
-            try: w.lift()
-            except Exception: pass
-            try: cw.lift()
-            except Exception: pass
-            for x in list(getattr(self, "_toc_float_wins", [])):  # 浮窗目录保持在最上层
-                try:
-                    if x.winfo_exists(): x.lift()
-                except Exception: pass
+        def _grp_top():
+            """整组置顶态(代码区: 预览窗 + 停靠主窗 + 停靠阅读区):
+            阅读区"停靠且自身点亮置顶" → 整组置顶; 主窗按钮点亮且主窗处于停靠形态 → 整组置顶。
+            主窗为弹出(独立)形态或阅读区为浮窗时的置顶只管自己, 不把预览窗整体拉成置顶"""
+            docked = bool(_dock.get("on") and _dock.get("win") is not None)
+            _rw = _reader_dock.get('win')  # 仅停靠阅读区会登记(浮窗阅读区不在此列)
+            try: r_alive = _rw is not None and bool(_rw.winfo_exists())
+            except Exception: r_alive = False
+            rpin = bool(r_alive and self._reader_settings.get('pinned'))
+            return rpin or (bool(main_pin.get("on")) and docked)
 
         def _apply_top_pair():
-            """置顶跟按钮走: 开=主窗+最近预览窗都置顶(独立/停靠一致); 关=都恢复普通层级"""
+            """置顶跟按钮走: 主窗只按自身按钮; 停靠时主窗+预览窗属"代码区整组"一起置顶;
+            阅读区停靠且自身点亮置顶时阅读区+预览窗同属整组(阅读区是预览窗的owner, 两者置顶位必须一致)。
+            各窗口置顶互不强制压层: 谁点亮谁在顶层带最前, 可自由切换前后"""
             on = bool(main_pin.get("on"))
-            targets = [cw] + ([c["win"] for c in self._preview_ctxs
-                               if c.get("win") is not None and c["win"].winfo_exists()])
-            targets += [x for x in getattr(self, "_toc_float_wins", []) if x.winfo_exists()]  # 浮窗目录跟随置顶
-            for w in targets:
-                try: w.attributes('-topmost', on)
+            _rw = _reader_dock.get('win')
+            try: _r_alive = _rw is not None and bool(_rw.winfo_exists())
+            except Exception: _r_alive = False
+            docked = bool(_dock.get("on") and _dock.get("win") is not None)
+            eff = _grp_top()  # 代码区整组置顶: 停靠形态下主窗按钮代表整组, 阅读区按钮代表阅读区+代码区
+            # 主窗只看自己的按钮: 阅读区停靠置顶时主窗不跟着置顶, 点主窗只是普通激活(不会越过置顶的阅读区);
+            # 想主窗在前就点主窗"置顶"按钮, 两者自由切换
+            _win_set_topmost(cw, on)
+            for c in self._preview_ctxs:
+                w = c.get("win")
+                if w is None: continue
+                try:
+                    if w.winfo_exists(): _win_set_topmost(w, eff)
+                except Exception: pass
+            for x in getattr(self, "_toc_float_wins", []):  # 浮窗目录跟随置顶(主窗自身置顶时也跟随)
+                try:
+                    if x.winfo_exists(): _win_set_topmost(x, on or eff)
                 except Exception: pass
             # 停靠态下cw是overrideredirect的WS_POPUP: Tk的-topmost属性对该窗口不可靠,
-            # 直接用_win_set_owner同步WS_EX_TOPMOST位(挂owner+清/置topmost) 确保置顶按钮生效
-            if _dock.get("on") and _dock.get("win") is not None:
+            # 直接用_win_set_owner同步WS_EX_TOPMOST位(挂owner+清/置topmost) 确保置顶按钮生效。
+            # 置顶位只跟主窗自己的按钮: 不能让cw跟着整组置顶(那会让主窗进入置顶层, 点一下就越到置顶的阅读区前面)
+            if docked:
                 _win_set_owner(cw, _dock["win"], topmost=on)
+            # 阅读区停靠时同属"代码区整体": 整组一起置顶(自身置顶态独立保留)
+            if _r_alive:
+                _ow = _reader_dock.get('owner')  # 阅读窗停靠时贴靠的预览窗即其所有者(主窗可能已脱离停靠)
+                try: _ow = _ow if (_ow is not None and _ow.winfo_exists()) else None
+                except Exception: _ow = None
+                if _ow is None: _ow = _dock.get("win")
+                if _ow is not None: _win_set_owner(_rw, _ow, topmost=eff)
+            # 不再在末尾重排层级: 置顶位改完由系统自己处理z序, 主动插队反而会被owner隐式规则还原(闪一下又退回)
 
-        def _sync_layer(_e=None, w=None):
-            """停靠同层: 预览窗获得焦点/从最小化恢复 → 两窗一起前置(同级, 不被覆盖);
-            预览窗最小化时停靠窗跟着收起"""
+        def _apply_z_order(front=None):
+            """层级唯一入口: 只在置顶按钮切换时调用; 不跟随点击/几何/焦点/最小化。
+            置顶位完全由各窗自己的置顶按钮决定(点亮即提到置顶层最前, 可自由切换谁在前);
+            未置顶窗口根本到不了置顶层, 用户点哪个窗口就由系统正常前置。
+            绝不主动搬动预览窗/阅读窗/停靠主窗的相对z序: 阅读区与停靠主窗都是预览窗的owner子窗,
+            系统保证"owner子窗在owner之上", 主动插到owner正上方会立刻被隐式规则还原 → 表现为"闪一下又退回"。
+            跨置顶带插入还会被系统偷偷改写置顶位, 这也是置顶按钮失效/层级怪异的来源"""
+            if _closing['on']: return
+            def _ok(w):
+                try: return w is not None and bool(w.winfo_exists())
+                except Exception: return False
+            if front == 'main':
+                if bool(main_pin.get('on')) and _win_is_topmost(cw): _win_raise_top(cw)
+                elif _dock.get('on') and _dock.get('win') is not None and _ok(_dock.get('win')):
+                    _win_ensure_above(cw, _dock['win'])  # 未点亮: 只在同一置顶带内纠偏"停靠窗掉到预览窗之下"
+                return
+            # 'reader'(默认): 阅读窗刚点亮置顶 → 提到置顶层最前
+            rw = _reader_dock.get('win') if _ok(_reader_dock.get('win')) else _reader_dock.get('float')
+            if not _ok(rw): return
+            on = (bool(self._reader_settings.get('pinned')) if rw is _reader_dock.get('win')
+                  else bool(_reader_dock.get('float_pin')))
+            if on and _win_is_topmost(rw):
+                _win_raise_top(rw)
+            elif rw is _reader_dock.get('win') and _reader_dock.get('owner') is not None:
+                _win_ensure_above(rw, _reader_dock['owner'])  # 未点亮: 带内纠偏"停靠阅读区掉到预览窗之下"
+
+        def _sync_layer(_e=None, w=None, activate=False):
+            """停靠跟随: 只处理最小化/还原(预览窗最小化 → 停靠窗一起收起, 还原 → 一起显示),
+            并在重新映射后幂等补挂owner。绝不改z序/置顶位:
+            点击窗口由系统正常前置, 层级只由置顶按钮决定"""
+            if _closing['on'] or not cw.winfo_exists(): return
             w = w or _dock["win"]
             if not (_dock["on"] and w is not None and w.winfo_exists()): return
             try: st = w.state()
@@ -949,29 +2001,52 @@ class ClassList:
                 if st == "iconic":
                     cw.withdraw()
                 elif st == "normal":
-                    if cw.state() != "normal": cw.deiconify()
-                    _layer_pair(w)
+                    if cw.state() != "normal":
+                        cw.deiconify()
+                        _win_set_owner(cw, w, topmost=bool(main_pin.get('on')))  # 重新映射后补挂owner(幂等, 不重复改写)
+                    if activate: _win_activate(w)  # 从最小化恢复才需要显式激活(点击本身已激活)
             except Exception: pass
 
-        _dock_bottom = {"bar": None}
+        _dock_bottom = {"bar": None, "left": None}
 
         def _set_dock_bottom_bar(show):
-            """停靠态底边1px通长覆盖条: 压住列表/滚动条自身边框, 整条宽度都是1px"""
+            """停靠态覆盖条: 底边1px通长压住列表/滚动条自身边框;
+            左缘1px压住主窗自身左边框(靠回停靠时那条边框会残留成黑线)"""
             if show:
                 if _dock_bottom["bar"] is None:
                     bar = tk.Frame(cw, bg="#8C8C8C", bd=0, highlightthickness=0)
                     bar.place(x=0, rely=1.0, y=-1, relwidth=1.0, height=1)
                     _dock_bottom["bar"] = bar
+                if _dock_bottom["left"] is None:
+                    lb = tk.Frame(cw, bg=_pane_bg, bd=0, highlightthickness=0)
+                    # 只覆盖中间段: 上下各让出1px(上边框/底部覆盖条), 否则左上/左下角会冒出窗底色像素点
+                    lb.place(x=0, y=1, width=1, relheight=1.0, height=-2)
+                    lb.lift()
+                    _dock_bottom["left"] = lb
             else:
-                if _dock_bottom["bar"] is not None:
-                    try: _dock_bottom["bar"].destroy()
-                    except Exception: pass
-                    _dock_bottom["bar"] = None
+                for _k in ("bar", "left"):
+                    if _dock_bottom[_k] is not None:
+                        try: _dock_bottom[_k].destroy()
+                        except Exception: pass
+                        _dock_bottom[_k] = None
 
-        def _set_dock(on, keep_state=False):
+        def _reader_dock_active():
+            """阅读窗是否正以停靠形态占用预览窗右缘(占用时主窗不能再停靠到同一位置)"""
+            return bool(_reader_dock.get('active'))
+
+        def _set_dock(on, keep_state=False, below=None):
             """切换停靠: on=True 贴预览窗右侧(必要时用spine首个文件开预览); off=False 恢复独立窗口
-            keep_state=True: 仅解除停靠(如预览窗被关), 不改记忆的状态"""
+            keep_state=True: 仅解除停靠(如预览窗被关), 不改记忆的状态
+            below: 脱离停靠后把主窗压在该窗口之下(阅读区停靠时主窗让位, 不能盖住阅读区)
+            与阅读窗同款"隐藏→改形态→一次显示", 中间帧不落屏(不再冻结整棵HWND树/全树重绘)"""
             on = bool(on)
+            if _closing['on'] or not cw.winfo_exists(): return  # 关闭中的残留回调不得重建/切形态
+            if on and not _dock["on"] and _reader_dock_active():
+                # 阅读窗正占用预览窗右缘: 此时再让主窗停靠会与阅读窗完全重叠(不便操作) → 禁止停靠,
+                # 主窗保持独立窗口形态(用户可自行拖动摆放); 顺手把主窗提到最前, 让用户看到它没被停靠
+                try: cw.lift()
+                except Exception: pass
+                return
             if on == _dock["on"] and (not on or _dock["win"] is not None): return
             _dock["on"] = on
             if not keep_state: self.win_size._states['class_list_docked'] = '1' if on else '0'
@@ -987,36 +2062,64 @@ class ClassList:
                     win = _dock_target()
                 if win is None:  # 仍没有(无html): 放弃停靠
                     _dock["on"] = False; self.win_size._states['class_list_docked'] = '0'; return
+                if not _dock["on"]:
+                    # 预览创建过程中停靠被撤销(如预览窗被关): 不能继续走overrideredirect(True),
+                    # 否则主窗会变成无标题栏且状态卡死
+                    return
                 _dock["win"] = win
-                _dock["geom"], _dock["w"] = cw.geometry(), max(300, cw.winfo_width())
+                # 回贴(阅读窗让位结束后自动停靠)时沿用"让位前"的独立几何: Windows 上 wm geometry 异步生效,
+                # 刚 restore 完立刻读 cw.geometry() 可能还是旧的(让位后的)坐标, 会把错误坐标记成停靠几何
+                _rg = _dock.pop('resume_geom', None)
+                _dock["geom"], _dock["w"] = (_rg or cw.geometry()), max(300, cw.winfo_width())
+                if int(_dock.get('reader_suspend_count', 0)) == 0:
+                    self.win_size._states['reader_sash'] = str(_dock["w"])  # 主窗停靠宽度=阅读窗停靠宽度
                 _tp = bool(main_pin.get("on"))
-                # overrideredirect前先同步Tk内部-topmost属性: 防止重建窗口时Tk从缓存恢复-topmost=True
-                try: cw.attributes('-topmost', _tp)
+                show_after = cw.state() != 'withdrawn'  # 预览最小化时停靠窗被收起: 保持隐藏, 不擅自显示
+                # 与阅读窗同一套: 先隐藏, 所有形态/样式/几何改动都在隐藏态完成, 最后一次deiconify出最终帧。
+                # 不再冻结/重扫整棵HWND树, 也不再靠一堆after补丁修中间帧(那是主窗卡顿的主因)
+                try: cw.withdraw()
                 except Exception: pass
-                try: cw.overrideredirect(True)  # 去掉标题栏彻底贴靠
-                except Exception: pass
-                # overrideredirect后再次同步: WS_POPUP窗口Tk的-topmost不可靠 用_win_set_owner显式管理WS_EX_TOPMOST
-                try: cw.attributes('-topmost', _tp)
-                except Exception: pass
-                _win_set_owner(cw, win, topmost=_tp)  # 挂owner+同步WS_EX_TOPMOST: 彻底消除popup常驻置顶
-                cw.after(120, lambda w=win, t=_tp: _win_set_owner(cw, w, topmost=t))  # overrideredirect重建窗口后补挂(owner会丢)
-                cw.after(300, lambda w=win, t=_tp: _win_set_owner(cw, w, topmost=t))  # 三次重试 确保owner/topmost稳定
-                # 置顶状态沿用内存记忆, 停靠/脱离都不改(用户点"置顶"按钮才切)
-                # 监视预览窗最大化/还原: 只切主窗口形态, 不再做任何拼屏
-                _dock["max_ids"] = [win.bind(seq, lambda e, w=win: _on_preview_max(e, w), add='+')
-                                    for seq in ('<Configure>', '<Map>')]
-                _on_preview_max(None, win)  # 若预览窗此刻已最大化, 立即脱离停靠
-                if not _dock["on"]: return
-                # 无标题栏后加1px边框(窗底色透出): 否则贴靠时与其他窗口边界难分辨
-                # 左缘不留边框: 左边紧贴预览窗 两侧边框会叠在一起显得很粗
                 try:
-                    if "bg" not in _dock: _dock["bg"] = cw.cget("bg")
-                    cw.configure(bg="#8C8C8C")  # 边框色
-                    # 上/右1px走窗底色; 底部不留padding(否则和列表自身边框叠成2px),
-                    # 另用1px覆盖条通长压住列表/滚动条下缘, 全宽保持1px
-                    pw.pack_configure(padx=(0, 1), pady=(1, 0))
-                except Exception: pass
-                _set_dock_bottom_bar(True)
+                    # overrideredirect前先同步Tk内部-topmost属性: 防止重建窗口时Tk从缓存恢复-topmost=True
+                    _win_set_topmost(cw, _tp)
+                    try: cw.overrideredirect(True)  # 去掉标题栏彻底贴靠
+                    except Exception: pass
+                    # 监视预览窗最大化/还原: 只切主窗口形态(可能立刻触发脱离停靠, 内部会自行恢复显示, 无副作用)
+                    _dock["max_ids"] = [win.bind(seq, lambda e, w=win: _on_preview_max(e, w), add='+')
+                                        for seq in ('<Configure>', '<Map>')]
+                    _on_preview_max(None, win)  # 若预览窗此刻已最大化, 立即脱离停靠
+                    if not _dock["on"]: return
+                    # 无标题栏后加1px边框(窗底色透出): 否则贴靠时与其他窗口边界难分辨
+                    # 左缘不留边框: 左边紧贴预览窗 两侧边框会叠在一起显得很粗
+                    try:
+                        if "bg" not in _dock: _dock["bg"] = cw.cget("bg")
+                        cw.configure(bg="#8C8C8C")  # 边框色
+                        # 上/右1px走窗底色; 底部不留padding(否则和列表自身边框叠成2px),
+                        # 另用1px覆盖条通长压住列表/滚动条下缘, 全宽保持1px
+                        pw.pack_configure(padx=(0, 1), pady=(1, 0))
+                    except Exception: pass
+                    _set_dock_bottom_bar(True)
+                    if main_pin.get("on"): _win_set_topmost(win, True)  # 按钮已是置顶态时同步给预览窗
+                    _place_docked()
+                finally:
+                    if show_after:
+                        try: cw.deiconify()
+                        except Exception: pass
+                        # 预览窗此刻最大化时上面的_on_preview_max已触发脱离: 不能再把独立主窗挂回预览窗
+                        if _dock["on"]:
+                            # Tk首次映射overrideredirect窗口会重建HWND: 建窗时挂的owner/topmost/几何全丢,
+                            # 按新HWND再落一次(同阅读窗_mount_reader_dock: 首帧即最终形态, 无分步重排)
+                            _win_set_owner(cw, win, topmost=_tp)  # 内含置顶位同步(幂等)
+                            _win_ensure_above(cw, win)  # 新HWND可能落在预览窗之下: 只把主窗提回预览窗之上(不动其他窗)
+                            _place_docked()
+                # owner在HWND重建后仍可能被系统清掉: 两次轻量重试(只改样式位, 不重绘/不改几何)
+                def _relayer_dock(w=win, t=_tp):
+                    if not (_dock["on"] and _dock["win"] is w): return
+                    _win_set_owner(cw, w, topmost=t)
+                    _win_ensure_above(cw, w)  # HWND重建后掉到预览窗之下: 只把主窗提回预览窗之上(否则右缘1px边框会盖住主窗左缘)
+                    _place_docked()  # 层级操作会作废待生效几何: 重发一次定位(幂等, 位置未变时不发请求)
+                cw.after(120, _relayer_dock)
+                cw.after(300, _relayer_dock)
                 _dock["cid"] = win.bind('<Configure>', _place_docked, add='+')  # 即时贴合(与拖动手感一致)
                 def _close_with_preview(e=None, w=win):
                     """停靠态下预览窗被关 → 一并关闭class主窗口; 未停靠时预览窗独立关闭(主窗口保留)"""
@@ -1024,40 +2127,61 @@ class ClassList:
                     _dock["win"] = None; _dock["cid"] = None  # 窗口已随预览窗销毁, 无需解绑
                     try: on_class_list_close()
                     except Exception: pass
-                win.bind('<Destroy>', lambda e, f=_close_with_preview: f() if e.widget is win else None, add='+')
-                # 同层显示: 预览窗获得焦点/从最小化恢复 → 停靠窗一并前置; 预览窗最小化 → 停靠窗收起
-                _dock["layer_ids"] = [win.bind(seq, lambda e, w=win: _sync_layer(e, w), add='+')
-                                      for seq in ('<Map>', '<FocusIn>', '<Unmap>')]
-                # 点停靠窗也把预览窗一起提到同层(只提层级, 不改置顶状态)
-                _dock["cw_layer_ids"] = [cw.bind(seq, lambda e, w=win: _sync_layer(e, w), add='+')
-                                         for seq in ('<FocusIn>', '<Button-1>')]
-                if main_pin.get("on"): win.attributes('-topmost', True)  # 按钮已是置顶态时同步给预览窗
-                _place_docked()
-                # 首次停靠时预览窗/自身可能还没完成布局(高度或位置取到旧值), 稍后再对一次
-                cw.after(80, _place_docked); cw.after(260, _place_docked)
+                _dock["destroy_cid"] = win.bind('<Destroy>', lambda e, f=_close_with_preview: f() if e.widget is win else None, add='+')
+                # 同层显示: 预览窗最小化 → 停靠窗收起; 还原 → 一起显示。
+                # 不做任何层级重排/置顶同步: 点哪个窗口由系统正常前置, 层级只由置顶按钮决定
+                _dock["layer_ids"] = [win.bind('<Map>', lambda e, w=win: _sync_layer(e, w, True), add='+'),
+                                      win.bind('<Unmap>', lambda e, w=win: _sync_layer(e, w), add='+')]
             else:
                 win, cid, g = _dock["win"], _dock["cid"], _dock["geom"]
+                if below is not None and _reader_dock.get('main_geom'):
+                    g = _reader_dock.get('main_geom') or g  # 让位恢复: 优先用让位前记下的独立形态几何
                 _dock["win"] = None; _dock["cid"] = None
-                try: cw.overrideredirect(False)
-                except Exception: pass
-                # 不解绑预览窗上的监视回调: _place_docked/_sync_layer 内部都有 _dock["on"] 判断, 脱离后空转无害;
-                # 这里 unbind 会把最大化监视一起清掉(Tk同序列多绑定), 导致缩回后无法自动停靠
-                _dock["layer_ids"] = []; _dock["cw_layer_ids"] = []  # 回调内部有 _dock["on"] 判断, 只清记录不解绑
-                if win is not None:
-                    try: win.attributes('-topmost', bool(main_pin.get("on")))  # 预览窗置顶跟随按钮状态
+                # 弹出态: 解绑"随预览窗一并关闭"回调。它有独立 funcid, 不影响预览窗上的最大化监视,
+                # 但能确保独立主窗不会被随后销毁的预览窗连带关掉(停靠态才需要这条绑定)
+                if win is not None and _dock.get('destroy_cid'):
+                    try: win.unbind('<Destroy>', _dock['destroy_cid'])
                     except Exception: pass
-                _set_dock_bottom_bar(False)
+                _dock['destroy_cid'] = None
                 _tp = bool(main_pin.get("on"))
-                _win_set_owner(cw, None, topmost=_tp)  # 脱离停靠: 解除所有者关系(独立窗口回到普通z序)
-                try:  # 独立窗口恢复原样: 原底色与无内边距(列表边框不再额外叠加)
-                    cw.configure(bg=_dock.get("bg") or cw.cget("bg"))
-                    pw.pack_configure(padx=0, pady=0)
+                # 几何必须在overrideredirect(False)之前落位: 重建后的wrapper直接继承旧窗口位置,
+                # 之后补设的geometry会被重建过程吞掉(实测: 位置请求失效, 窗口停在停靠坐标)
+                if g:
+                    try: cw.geometry(g)
+                    except Exception: pass
+                # 与停靠同款: 先隐藏再切形态, 恢复边框/内边距/几何/样式全在隐藏态完成,
+                # 最后一次deiconify出最终帧(不再冻结整棵HWND树, 也不再5次压层重试)
+                try: cw.withdraw()
                 except Exception: pass
-                # overrideredirect(False)是延迟生效, 稍后补回可调整边框(系统标题栏+边框的观感)
-                cw.after(80, lambda t=_tp: (_win_set_style(cw, (_win_get_style(cw) or 0) | 0x00040000 | 0x00C00000),
-                                      _win_set_owner(cw, None, topmost=t)))
-                if g: cw.geometry(g)  # 恢复停靠前的独立窗口几何
-                cw.deiconify(); cw.lift()
+                try:
+                    try: cw.overrideredirect(False)
+                    except Exception: pass
+                    # 不解绑预览窗上的监视回调: _place_docked/_sync_layer 内部都有 _dock["on"] 判断, 脱离后空转无害;
+                    # 这里 unbind 会把最大化监视一起清掉(Tk同序列多绑定), 导致缩回后无法自动停靠
+                    _dock["layer_ids"] = []
+                    _set_dock_bottom_bar(False)
+                    _win_set_owner(cw, None, topmost=_tp)  # 脱离停靠: 解除所有者关系(独立窗口回到普通z序)
+                    try:  # 独立窗口恢复原样: 原底色与无内边距(列表边框不再额外叠加)
+                        cw.configure(bg=_dock.get("bg") or cw.cget("bg"))
+                        pw.pack_configure(padx=0, pady=0)
+                    except Exception: pass
+                    if g: cw.geometry(g)  # 恢复停靠前的独立窗口几何(让位时即"内存记忆"的坐标)
+                finally:
+                    # 一次显示: 新HWND上把样式/几何/层级落定后再出最终帧
+                    try: cw.deiconify()
+                    except Exception: pass
+                    def _restore_style(t=_tp, b=below, gg=g):
+                        _win_set_style(cw, (_win_get_style(cw) or 0) | 0x00040000 | 0x00C00000)
+                        _win_set_owner(cw, None, topmost=t)  # 内部会把cw提到最上层
+                        if gg: cw.geometry(gg)  # 重建HWND可能吞掉几何: 显示后再落一次
+                        if b is not None and not t: _win_place_below(cw, b)  # 让位: 压回预览窗之下(主窗置顶时不压层)
+                    _restore_style()
+                    if below is None: cw.lift()
+                _apply_top_pair()  # 预览窗/整组置顶回到各自按钮的真实状态: 主窗弹出形态不再牵连预览窗
+                # 轻量补丁: 只补样式位(不再动owner/置顶/层级: 那会在80ms后把主窗重新抬到预览窗之上)
+                cw.after(120, lambda: _win_set_style(cw, (_win_get_style(cw) or 0) | 0x00040000 | 0x00C00000))
+                if below is not None and not _tp:
+                    cw.after(120, lambda b=below: _win_place_below(cw, b))  # 让位: 一次补压层即可
         
         def save_changes():
             if not self.modified_files: return messagebox.showinfo("保存", "没有检测到任何更改。", parent=cw)
@@ -1454,6 +2578,7 @@ class ClassList:
 
         # 预览逻辑+搜索框
         def preview_file(e=None, force_new=False):
+            _reader_prof = os.environ.get('READER_PROF')
             if DND_FILES:
                 ftree.tk.call('set', '::tkdnd::_state', 'press')  # 重置tkdnd状态机
                 drag_out_handler.suppress_drag = True  # 一次性拦截下次DragInit(防双击预览误触发拖出)
@@ -1476,7 +2601,11 @@ class ClassList:
                     if self._preview_ctxs:
                         ctx = self._preview_ctxs[-1]
                         ctx["load"](p)
-                        ctx["win"].deiconify(); ctx["win"].lift(); ctx["win"].focus_force()
+                        # 只切换正文, 不改窗口层级: 在class列表点html不该把预览/阅读窗提到最前
+                        try:
+                            if ctx["win"].state() == 'iconic': ctx["win"].deiconify()  # 最小化时恢复显示
+                        except tk.TclError:
+                            pass
                         return
                 key = "class_list_preview"
                 rec = self.win_size.setup(win := tk.Toplevel(cw), key, f"600x500+{self.root.winfo_x()-300}+{self.root.winfo_y()+50}", mode='cascade')
@@ -1553,8 +2682,12 @@ class ClassList:
                 chk_group.pack(side="left", padx=(3, 3))
                 ttk.Checkbutton(chk_group, text="全局匹配", variable=global_search_var, command=lambda: do_find(reset=True, force=True, navigate=False)).pack(side="left")
                 sl = ttk.Label(sf, text="0/0"); sl.pack(side="right", padx=5)
-                [ttk.Button(sf, text=t, width=3, command=lambda r=v: do_find(rev=r)).pack(side="right") for t, v in [("↓", 0), ("↑", 1)]]
+                nav_btns = [ttk.Button(sf, text=t, width=3, command=lambda r=v: do_find(rev=r)) for t, v in [("↓", 0), ("↑", 1)]]
+                [b.pack(side="right") for b in nav_btns]
 
+                # 阅读模式: 勾选后在源码上方显示清洗后的只读阅读视图(搜索二期开放)
+                reader_mode_var = tk.BooleanVar(value=bool(self._reader_settings.get('reader_mode')))
+                reader_mode_var.trace_add("write", lambda *a: self._reader_settings.__setitem__('reader_mode', reader_mode_var.get()))
                 # 替换模式: 勾选"替换"在搜索行与正文间展开替换行(无缝切换 不动搜索结果/标色/当前匹配位置)
                 replace_mode_var = tk.BooleanVar(value=bool(self._persist_search_state.get('replace_mode')))
                 replace_mode_var.trace_add("write", lambda *a: self._persist_search_state.__setitem__('replace_mode', replace_mode_var.get()))
@@ -1575,16 +2708,20 @@ class ClassList:
                 self._bind_history_delete(re_box)  # 替换历史下拉: 指向历史项按Del/右键删除
                 # 右侧垫片与搜索行右侧(计数+↑↓)簇等宽 使替换框与搜索框左右缘对齐(动态同步)
                 rspacer = ttk.Frame(rf2, width=1)
+                chk_reader = ttk.Checkbutton(rf2, text="阅读模式", variable=reader_mode_var, command=lambda: _toggle_reader_mode(defer=True))
+                reader_chk_pad = (6, 0)  # 与全部替换按钮的间距
                 btn_reall = ttk.Button(rf2, text="全部替换", width=8, command=lambda: do_replace_all())
                 btn_re = ttk.Button(rf2, text="替换", width=5, command=lambda: do_replace_cur())
                 btn_re_pad = (5, 3)  # 左:与替换框留更大空隙; 右:与全部替换按钮间距
-                rspacer.pack(side="right"); btn_reall.pack(side="right"); btn_re.pack(side="right", padx=btn_re_pad)
+                rspacer.pack(side="right"); chk_reader.pack(side="right", padx=reader_chk_pad); btn_reall.pack(side="right"); btn_re.pack(side="right", padx=btn_re_pad)
                 re_box.pack(side="left", fill="x", expand=1)
                 def _align_replace_row(_e=None):
                     if not rf2.winfo_ismapped(): return
                     try:
                         target = sf.winfo_x() + se.winfo_x() + se.winfo_width() - rf2.winfo_x()  # 搜索框右缘(相对win)
-                        rspacer.config(width=max(0, rf2.winfo_width() - btn_re.winfo_width() - sum(btn_re_pad) - btn_reall.winfo_width() - int(target)))
+                        used = (btn_re.winfo_width() + sum(btn_re_pad) + btn_reall.winfo_width()
+                                + chk_reader.winfo_width() + sum(reader_chk_pad))
+                        rspacer.config(width=max(0, rf2.winfo_width() - used - int(target)))
                     except Exception: pass
                 win.bind("<Configure>", lambda e: win.after_idle(_align_replace_row), add="+")
                 rf2.bind("<Map>", lambda e: win.after_idle(_align_replace_row))  # 切换显示时重对齐
@@ -1594,21 +2731,1117 @@ class ClassList:
                 re_box.bind("<Destroy>", lambda e: self._replace_boxes.remove(re_box) if re_box in self._replace_boxes else None, add="+")
                 # 注意: 不绑Return执行替换(IME确认回车会以未写完的替换串误替换 致匹配丢失) 执行只走"替换/全部替换"按钮
                 def toggle_replace():
-                    if replace_mode_var.get(): rf2.pack(side="top", fill="x", padx=2, pady=(0, 2), before=sv)  # before=sv保持行序(正文之上 sv右侧)
+                    if replace_mode_var.get(): rf2.pack(side="top", fill="x", padx=2, pady=(0, 2), before=sv)
                     else: rf2.pack_forget()
                 ttk.Checkbutton(chk_group, text="替换", variable=replace_mode_var, command=toggle_replace).pack(side="left", padx=(2, 0))
                 if replace_mode_var.get(): rf2.pack(side="top", fill="x", padx=2, pady=(0, 2))  # 记忆为替换模式时初始展开
                 # wrap="word"渲染颜色多起来会造成卡顿 改为wrap="char"减轻渲染压力
                 # borderwidth=0: 去掉Text自带sunken边框(否则和1px分割线并排成双竖线)
                 txt = tk.Text(right, font=('Consolas', 10), wrap="char", undo=True, autoseparators=True,
-                              borderwidth=0, relief="flat")
+                              borderwidth=0, relief="flat", exportselection=False)
+                try:
+                    # 阅读区是独立Toplevel: 在阅读区拖选时焦点在阅读画布, 源码Text失焦。
+                    # Tk 的 sel 标签默认只在控件有焦点时绘制(-inactiveselectbackground 默认空串),
+                    # 所以"整段选中"虽然加上了 sel tag, 屏幕上却只剩按下时的单字符 sync_cursor 高亮
+                    # -> 表现为"阅读区拖选, 代码区只同步一个字符"。这里让失焦时也按同样颜色绘制选区。
+                    txt.configure(inactiveselectbackground=txt.cget('selectbackground'))
+                except tk.TclError:
+                    pass
                 sv = ttk.Scrollbar(right, command=txt.yview); txt.config(yscrollcommand=sv.set)
                 [f.pack(side=s, fill=y, expand=e) for f,s,y,e in [(sv,"right","y",0), (txt,"bottom","both",1)]]  # txt底部填充: 搜索/替换行之上 sv右侧
                 [txt.tag_config(k, background=v) for k,v in [("m", "yellow"), ("cur", "orange")]]
                 # sel(系统选中)提至最高优先级，避免选中标黄文本会难以辨别文字(白字黄底)
                 txt.tag_raise("sel")
+
+                # ===== 阅读模式: 独立ReaderPane(右侧停靠/无标题弹窗) =====
+                READER_THEMES = {'light': ('#FFFFFF', '#222222', 'FFFFFF'),
+                                 'dark': ('#1E1E1E', '#D4D4D4', '1E1E1E')}
+                reader_state = {'text': '', 'src_map': [], 'source': '', 'src_rev': None, 'imgs': [], 'headings': [],
+                                'rubies': [], 'render_w': 0,
+                                'pinned': bool(self._reader_settings.get('pinned'))}
+                view_scroll = {'source_off': None, 'reader_disp': None}
+                view_sel = {'source': None, 'reader': None}
+                reader_dock_state = {'dock_w': 0, 'desired_w': 0,
+                                     'drag': False, 'follow_bound': False, 'mounting': False,
+                                     'layer_bound': False, 'hidden': False}
+                reader_img_names = []
+                reader_host = reader_float = reader_pane = reader_bar = reader_cv = rsv = None
+                cview = None       # Canvas 阅读器(排版+绘制+选区): 阅读区只有 1 个 HWND
+                reader_win = None  # 停靠阅读区所在的贴合窗口(无标题Toplevel, 与主窗停靠同款)
+                reader_theme_btn = reader_font_btn = reader_layout_btn = reader_pin_btn = reader_close_btn = None
+                reader_theme_var = tk.StringVar(value=self._reader_settings.get('theme', 'light'))
+                reader_size_var = tk.IntVar(value=int(self._reader_settings.get('size', 12)))
+                reader_font_var = tk.StringVar(value=self._reader_settings.get('font', '宋体'))
+                reader_spacing_var = tk.StringVar(value=f"行距{float(self._reader_settings.get('spacing', 1.0)):g}")
+                reader_img_ratio_var = tk.StringVar(value=f"图高{float(self._reader_settings.get('img_ratio', 0.8) or 0.8):g}")
+
+                def _reader_theme_colors():
+                    # (底色, 字色, 注音色, 选区底色, 游标底色, 图片占位底色)
+                    dark = reader_theme_var.get() == 'dark'
+                    bg, fg, imgg = READER_THEMES.get(reader_theme_var.get(), READER_THEMES['light'])
+                    return (bg, fg,
+                            "#9A9A9A" if dark else "#666666",   # 注音色
+                            "#3A5F8F" if dark else "#B5D3F0",   # 选区底色
+                            "#35506E" if dark else "#DDEBFF",   # 同步游标底色
+                            imgg)
+
+                def _apply_reader_style():
+                    # 换配色: 只改颜色不重排(Canvas item 逐个改 fill, 不产生中间帧)
+                    bg, fg, rt_fg, sel_bg, cur_bg, imgg = _reader_theme_colors()
+                    if reader_cv is not None:
+                        try: reader_cv.config(bg=bg)
+                        except tk.TclError: pass
+                    if cview is not None:
+                        cview.set_theme(ReaderTheme(bg=bg, fg=fg, rt_fg=rt_fg,
+                                                    sel_bg=sel_bg, img_bg=imgg,
+                                                    cur_bg=cur_bg))
+                    return imgg
+
+                def _reader_make_fonts():
+                    # 正文 / 粗体(标题) / 注音(小一号)
+                    fam = reader_font_var.get(); size = int(reader_size_var.get())
+                    return {'base': tkfont.Font(family=fam, size=size),
+                            'bold': tkfont.Font(family=fam, size=size, weight='bold'),
+                            'rt': tkfont.Font(family=fam, size=max(7, size - 3))}
+
+                def _reader_rebuild_fonts():
+                    # 字号/字体变了: 度量函数要换 -> 重建引擎并重排
+                    if cview is None: return
+                    fonts = _reader_make_fonts()
+                    cview.engine = LayoutEngine(build_styles(**fonts))
+                    cview.fonts = fonts
+
+                def _toggle_reader_theme():
+                    reader_theme_var.set('dark' if reader_theme_var.get() == 'light' else 'light')
+                    self._reader_settings['theme'] = reader_theme_var.get()
+                    _apply_reader_style()
+                    if reader_theme_btn is not None:
+                        reader_theme_btn.config(text='深色' if reader_theme_var.get() == 'light' else '浅色')
+                    # 透明底图片按新底色重新合成(gaiji字形在深色主题下要墨迹化成浅色)
+                    if reader_mode_var.get() and cview is not None:
+                        _refresh_reader_images()
+                    # Canvas 方案: 换主题只改 item 颜色, 不重建不重排 -> 不会闪
+
+                def _change_reader_size(delta):
+                    size = max(8, min(24, int(reader_size_var.get()) + delta))
+                    reader_size_var.set(size)
+                    self._reader_settings['size'] = size
+                    _apply_reader_style()
+                    if reader_mode_var.get() and cview is not None:
+                        _reader_rebuild_fonts()
+                        _rerender_reader_keep_view(force=True)
+
+                def _change_reader_font():
+                    self._reader_settings['font'] = reader_font_var.get()
+                    _apply_reader_style()
+                    if reader_mode_var.get() and cview is not None:
+                        _reader_rebuild_fonts()
+                        _rerender_reader_keep_view(force=True)
+
+                _READER_SPACING_LEVELS = (1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.4)
+
+                def _cycle_reader_spacing():
+                    """行距: 点一下切到下一档(1.0 → 2.4 循环), 重排后保持视图位置"""
+                    cur = float(self._reader_settings.get('spacing', 1.0) or 1.0)
+                    levels = _READER_SPACING_LEVELS
+                    idx = min(range(len(levels)), key=lambda k: abs(levels[k] - cur))
+                    nxt = levels[(idx + 1) % len(levels)]
+                    self._reader_settings['spacing'] = nxt
+                    reader_spacing_var.set(f"行距{nxt:g}")
+                    if cview is not None:
+                        cview.line_spacing = nxt
+                    if reader_mode_var.get() and cview is not None:
+                        _rerender_reader_keep_view(force=True)
+
+                _READER_IMG_RATIO_LEVELS = (0.4, 0.6, 0.8, 1.0)
+
+                def _cycle_reader_img_ratio():
+                    """图片高度占比: 点一下切到下一档(0.4 → 1.0 循环), 换规格重排后保持视图位置"""
+                    cur = float(self._reader_settings.get('img_ratio', 0.8) or 0.8)
+                    levels = _READER_IMG_RATIO_LEVELS
+                    idx = min(range(len(levels)), key=lambda k: abs(levels[k] - cur))
+                    nxt = levels[(idx + 1) % len(levels)]
+                    self._reader_settings['img_ratio'] = nxt
+                    reader_img_ratio_var.set(f"图高{nxt:g}")
+                    if not reader_mode_var.get() or cview is None: return
+                    sel = _reader_sel_disp(); top = _reader_top_disp()
+                    reader_state['layout_cache'] = None  # 规格变了: 缓存里是旧尺寸的图, 必须整篇重排
+                    _render_reader(reset_scroll=False)
+                    if sel: _reader_set_sel(sel)
+                    _restore_reader_disp(top)
+
+                def _src_off_to_disp(src_off):
+                    sm = reader_state.get('src_map') or []
+                    if not sm: return 0
+                    return min(bisect.bisect_left(sm, src_off), len(sm) - 1)
+
+                def _source_top_off():
+                    try:
+                        return _src_off_of(txt.index("@0,0")) or 0
+                    except Exception:
+                        return int(txt.yview()[0] * max(1, len(txt.get("1.0", "end-1c"))))
+
+                def _src_off_of(tk_idx):
+                    """Tk索引 → 源码字符偏移(让Tk自己数, 不拉全文: 拖拽选区时每个Motion都要算)"""
+                    try:
+                        return int(txt.count("1.0", str(tk_idx), "chars")[0])
+                    except Exception:
+                        return None
+
+                def _src_sel_offsets():
+                    """源码当前系统选区 → (起,止) 字符偏移"""
+                    try:
+                        ranges = txt.tag_ranges("sel")
+                        if not ranges: return None
+                        s, e = _src_off_of(ranges[0]), _src_off_of(ranges[-1])
+                        return (s, e) if s is not None and e is not None and e > s else None
+                    except Exception:
+                        return None
+
+                def _reader_top_disp():
+                    """视口顶部对应的显示偏移(Canvas: 直接问排版结果)"""
+                    if cview is None: return 0
+                    try:
+                        return cview.top_offset()
+                    except Exception:
+                        return 0
+
+                def _restore_reader_disp(disp):
+                    if cview is None: return
+                    try: cview.scroll_to_offset(int(disp or 0))
+                    except Exception: pass
+
+                def _reader_target_disp():
+                    """本次建窗应停在哪: 记忆值只在"源码视图没动过"时可信(记忆是上次关窗时的位置);
+                    否则(本次启动第一次开/关窗期间源码滚过/换过文件)按当前源码视图顶部实时换算"""
+                    disp = view_scroll.get('reader_disp')
+                    try:
+                        if disp is None or view_scroll.get('source_off') != _source_top_off():
+                            disp = _src_off_to_disp(_source_top_off())
+                    except Exception:
+                        pass
+                    return int(disp or 0)
+
+                def _sel_offsets(widget, content):
+                    try:
+                        ranges = widget.tag_ranges("sel")
+                        if not ranges: return None
+                        s, e = _tk_to_off(str(ranges[0]), content), _tk_to_off(str(ranges[-1]), content)
+                        return (s, e) if e > s else None
+                    except Exception:
+                        return None
+
+                def _set_sel_offsets(widget, content, span):
+                    if not span: return
+                    s, e = span
+                    try:
+                        widget.tag_remove("sel", "1.0", "end")
+                        widget.tag_add("sel", to_tk_idx(s, content), to_tk_idx(e, content))
+                        widget.see(to_tk_idx(s, content))
+                    except Exception:
+                        pass
+
+                # ===== 阅读窗偏移换算: Canvas 方案下显示偏移就是唯一坐标, 无需索引补偿 =====
+
+                def _reader_sel_disp():
+                    """阅读窗选区 → 显示偏移区间"""
+                    if cview is None: return None
+                    try:
+                        return cview.selection()
+                    except Exception:
+                        return None
+
+                def _reader_set_sel(span):
+                    """按显示偏移设置阅读窗选区"""
+                    if cview is None or not span: return
+                    s, e = span
+                    try:
+                        cview.set_selection(s, e)
+                        cview.see_offset(s)
+                    except Exception:
+                        pass
+
+                def _span_src_to_disp(span):
+                    """源码选区 → 显示偏移区间; 与注音单元相交时扩展到该注音(否则选不到注音区)"""
+                    return src_to_disp_span(reader_state.get('src_map') or [], span,
+                                            reader_state.get('rubies') or [])
+
+                def _span_disp_to_src(span):
+                    """显示偏移区间 → 源码选区; 选中注音时扩展到整段 ruby 源码"""
+                    return disp_to_src_span(reader_state.get('src_map') or [], span,
+                                            reader_state.get('rubies') or [])
+
+                def _rerender_reader_keep_view(force=False):
+                    """宽度/字号变化后重排: Canvas 只重排行盒(纯计算, 无中间帧, 不闪)"""
+                    if cview is None: return
+                    try:
+                        w = reader_cv.winfo_width(); h = reader_cv.winfo_height()
+                    except tk.TclError:
+                        return
+                    rw = int(reader_state.get('render_w') or 0)
+                    if w <= 100: return  # 画布还没映射/宽度未算出: 按1px排会排成每行一个字, 再排一次更费
+                    width_changed = force or not (rw > 100 and abs(w - rw) <= 2)
+                    spec_changed = h > 100 and _img_spec_changed(w, h)
+                    if not width_changed and not spec_changed:
+                        return  # 宽度几乎没变且图片规格没变: 不必重排
+                    if _reader_prof: print(f'[prof] rerender w={w} render_w={rw} force={force} spec={spec_changed}')
+                    sel = _reader_sel_disp()
+                    top = _reader_top_disp()
+                    if spec_changed:
+                        # 图片规格(按阅读窗宽高算)变了: 整篇重渲染换图, 否则图会停在旧尺寸
+                        reader_state['layout_cache'] = None
+                        _render_reader(reset_scroll=False, width_hint=w, height_hint=h)
+                    else:
+                        # 分块重排: 大章节拖拽/拉伸时宽度每变一次都整篇同步重排会明显卡手
+                        def _ready(lay=None, _w=w, _sel=sel, _top=top):
+                            reader_state['render_w'] = _w
+                            if _sel: _reader_set_sel(_sel)
+                            _restore_reader_disp(_top)
+                        cview.relayout_progressive(on_layout_ready=_ready, width=w)
+                        return
+                    if sel: _reader_set_sel(sel)
+                    _restore_reader_disp(top)
+
+                reader_resize = {'after': None}
+
+                def _schedule_reader_resize():
+                    if reader_resize['after'] is not None or not win.winfo_exists(): return
+                    def _do():
+                        reader_resize['after'] = None
+                        if cview is None: return
+                        _rerender_reader_keep_view()
+                    reader_resize['after'] = win.after(150, _do)
+
+                def _suspend_main_dock():
+                    """阅读窗占用预览窗右缘时, 主窗弹出为独立窗口(全局同一时刻只保留一个右靠边侧边栏);
+                    阅读窗关闭后若原本是停靠态再自动回贴。计数支持多个预览窗同时停靠"""
+                    if _closing['on'] or not cw.winfo_exists(): return
+                    cnt = int(_dock.get('reader_suspend_count', 0))
+                    if cnt == 0:
+                        reader_dock_state['main_was_docked'] = bool(_dock.get('on'))
+                        reader_dock_state['main_sash'] = self.win_size._states.get('reader_sash') if self.win_size else None
+                        # 让位前记下主窗"独立形态"的几何: 停靠中取停靠前的记忆值; 未停靠时优先用户记忆坐标
+                        # (停靠/弹出反复切换时当前坐标可能还停在上一次让位的临时位置: wm geometry 异步生效,
+                        #  直接用 cw.geometry() 会把临时位置当成记忆, 关闭阅读窗后就回不到原处)
+                        if _dock.get('on'):
+                            _reader_dock['main_geom'] = (_dock.get('geom') or
+                                                         (self.win_size._states.get('class_list_main') if self.win_size else None))
+                        else:
+                            # 未停靠: 用户记忆坐标即当前坐标(不做任何平移, 阅读窗关闭后原样留在原处)
+                            try: _reader_dock['main_geom'] = cw.geometry()
+                            except Exception: _reader_dock['main_geom'] = None
+                        _dock['reserved'] = 0
+                        _dock.pop('reserved_for', None)
+                        if _dock.get('on'):
+                            # 让位: 主窗恢复独立形态(恢复到记忆坐标)后压在预览窗之下(阅读窗又位于预览窗之上, 所以两者都在主窗之前)
+                            _set_dock(False, keep_state=True, below=win)
+                    _dock['reader_suspend_count'] = cnt + 1
+
+                def _resume_main_dock():
+                    if _closing['on'] or not cw.winfo_exists(): return
+                    cnt = int(_dock.get('reader_suspend_count', 0))
+                    if cnt <= 0: return
+                    _dock['reader_suspend_count'] = cnt - 1
+                    if cnt - 1 == 0:
+                        reader_dock_state['dock_w'] = 0
+                        _dock['reserved'] = 0
+                        _dock.pop('reserved_for', None)
+                        was = bool(reader_dock_state.pop('main_was_docked', False))
+                        rs = reader_dock_state.pop('main_sash', None)
+                        prev_geom = _reader_dock.get('main_geom')
+                        # 主窗原本停靠 → 让位期间弹出的位置不算新记忆, 回到让位前坐标(未停靠则原样不动)
+                        try:
+                            if was and prev_geom and cw.winfo_exists():
+                                cw.geometry(prev_geom)
+                        except Exception: pass
+                        # 让位记录延到本轮事件派发结束再清: 布局切换时 _show_reader 紧接着就会重建停靠阅读区并重新
+                        # 登记让位, 这里若同步清掉, 下一轮判断就会失效
+                        def _clear_main_avoid():
+                            if int(_dock.get('reader_suspend_count', 0)) or _reader_dock.get('active'): return
+                            _reader_dock['main_geom'] = None
+                        try: win.after_idle(_clear_main_avoid)
+                        except Exception: pass
+                        if was and not _dock.get('on'):
+                            if prev_geom: _dock['resume_geom'] = prev_geom  # 回贴时用让位前坐标(见_set_dock: wm geometry异步生效)
+                            _set_dock(True)  # 阅读窗已关: 主窗回贴预览窗右缘(记忆仍是停靠态)
+                            if rs and self.win_size: self.win_size._states['reader_sash'] = rs
+                        # 放在回贴之后: 阅读窗已关, 各窗口置顶回到自身按钮的真实状态(不再被整组状态牵连)
+                        try: _apply_top_pair()
+                        except Exception: pass
+
+                def _reader_bar_label(parent, text, command=None, fg="#555555"):
+                    w = tk.Label(parent, text=text, bg="#F0F0F0", fg=fg, padx=3, pady=0,
+                                 cursor="hand2" if command else "")
+                    if command: w.bind("<Button-1>", lambda e: command())
+                    return w
+
+                def _open_reader_font_picker(anchor):
+                    """字体选择: 弹出可搜索列表(输入即过滤, 回车/单击选中), 不用在菜单里逐个翻找"""
+                    host = anchor.winfo_toplevel()
+                    top = tk.Toplevel(host)
+                    top.withdraw()
+                    top.overrideredirect(True)
+                    outer = tk.Frame(top, bg="#8C8C8C", bd=0, highlightthickness=0)
+                    outer.pack(fill="both", expand=True)
+                    inner = tk.Frame(outer, bg="#FFFFFF", bd=0, highlightthickness=0)
+                    inner.pack(fill="both", expand=True, padx=1, pady=1)
+                    query = tk.StringVar()
+                    ent = tk.Entry(inner, textvariable=query, relief="flat", bd=0, highlightthickness=1,
+                                   highlightbackground="#B8B8B8", highlightcolor="#0078D4", font=("Consolas", 10))
+                    ent.pack(fill="x", padx=5, pady=(5, 3))
+                    box = tk.Frame(inner, bg="#FFFFFF")
+                    box.pack(fill="both", expand=True, padx=1, pady=(0, 1))
+                    sb = ttk.Scrollbar(box, orient="vertical")
+                    sb.pack(side="right", fill="y")
+                    lb = tk.Listbox(box, yscrollcommand=sb.set, relief="flat", bd=0, highlightthickness=0,
+                                    activestyle="none", exportselection=False, font=("Consolas", 10))
+                    lb.pack(side="left", fill="both", expand=True)
+                    sb.config(command=lb.yview)
+                    families = sorted(tkfont.families())
+                    shown = []
+
+                    def _close_popup(*_e):
+                        try: top.destroy()
+                        except Exception: pass
+
+                    def _refill(*_e):
+                        q = query.get().strip().lower()
+                        shown.clear()
+                        shown.extend(f for f in families if not q or q in f.lower())
+                        lb.delete(0, "end")
+                        for f in shown: lb.insert("end", f)
+                        if not shown: return
+                        try: idx = shown.index(reader_font_var.get())
+                        except ValueError: idx = 0
+                        lb.selection_clear(0, "end"); lb.selection_set(idx); lb.activate(idx); lb.see(idx)
+
+                    def _choose(*_e):
+                        sel = lb.curselection()
+                        if not sel: return
+                        reader_font_var.set(shown[sel[0]])
+                        _change_reader_font()
+                        _close_popup()
+
+                    def _click_choose(e):
+                        idx = lb.nearest(e.y)
+                        bb = lb.bbox(idx)
+                        if bb and e.y <= bb[1] + bb[3]:  # 只在真正点到条目时选中(点空白处不误选)
+                            lb.selection_clear(0, "end"); lb.selection_set(idx)
+                            _choose()
+                        return "break"
+
+                    def _move(step):
+                        sel = lb.curselection()
+                        idx = (sel[0] if sel else 0) + step
+                        if not shown: return
+                        idx = max(0, min(idx, len(shown) - 1))
+                        lb.selection_clear(0, "end"); lb.selection_set(idx); lb.activate(idx); lb.see(idx)
+
+                    def _focus_out(_e=None):
+                        def _check():
+                            try:
+                                if not top.winfo_exists(): return
+                                w = top.focus_get()
+                            except Exception:
+                                _close_popup(); return
+                            while w is not None:
+                                if w is top: return
+                                w = getattr(w, "master", None)
+                            _close_popup()
+                        top.after(80, _check)
+
+                    query.trace_add("write", _refill)
+                    ent.bind("<Down>", lambda e: (_move(1), "break")[1])
+                    ent.bind("<Up>", lambda e: (_move(-1), "break")[1])
+                    ent.bind("<Return>", lambda e: (_choose(), "break")[1])
+                    ent.bind("<Escape>", lambda e: (_close_popup(), "break")[1])
+                    lb.bind("<Return>", _choose)
+                    lb.bind("<Button-1>", _click_choose)
+                    top.bind("<Escape>", _close_popup)
+                    top.bind("<FocusOut>", _focus_out, add="+")
+                    _refill()
+                    top.update_idletasks()
+                    w, h = 260, 320
+                    x, y = anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height()
+                    sw, sh = top.winfo_screenwidth(), top.winfo_screenheight()
+                    if y + h > sh - 8: y = max(0, anchor.winfo_rooty() - h)
+                    x = max(0, min(x, sw - w))
+                    top.geometry(f"{w}x{h}+{x}+{y}")
+                    top.deiconify()
+                    # 弹层与宿主同置顶带: 宿主在置顶层时弹层也必须置顶(非置顶弹层会被置顶宿主压住),
+                    # 不再靠"插到宿主正上方"强行跨带(那会被系统顺带提成置顶, 表现为闪一下)
+                    _tp_host = _win_is_topmost(host)
+                    _win_set_owner(top, host, topmost=_tp_host)
+                    if _tp_host: _win_raise_top(top)
+                    else: _win_raise_above(top, host)
+                    ent.focus_force()
+                    try:  # overrideredirect弹层未必直接拿到键盘焦点: 取不到就显式前置一次再聚焦
+                        if top.focus_get() is not ent:
+                            import ctypes
+                            fr = top.wm_frame(); hwnd = int(fr, 16) if str(fr).startswith('0x') else int(fr)
+                            ctypes.windll.user32.SetForegroundWindow(hwnd)
+                            ent.focus_force()
+                    except Exception: pass
+
+                def _reader_wheel(e):
+                    """滚轮滚动阅读区(Canvas 自绘: 滚轮直接作用于画布, 不再需要转发给子窗口)"""
+                    if cview is None: return 'break'
+                    try:
+                        d = int(-e.delta / 120) or (-1 if e.delta > 0 else 1)
+                        cview.scroll_lines(d)
+                    except tk.TclError:
+                        pass
+                    return 'break'
+
+                def _build_reader_widgets(parent, floating):
+                    nonlocal reader_bar, reader_cv, cview, rsv, reader_theme_btn, reader_font_btn
+                    nonlocal reader_layout_btn, reader_pin_btn, reader_close_btn
+                    # 按钮栏高度对齐左侧"文件列表"标题栏(lf_top: 标签高+上下各4px pady), 不再硬编码20px
+                    try: _bar_h = max(20, int(lf_top.winfo_reqheight()))
+                    except Exception: _bar_h = 26
+                    reader_bar = tk.Frame(parent, bg="#F0F0F0", height=_bar_h, bd=0, highlightthickness=0)
+                    reader_bar.pack(side="top", fill="x")
+                    reader_bar.pack_propagate(False)
+                    reader_theme_btn = _reader_bar_label(reader_bar, '深色' if reader_theme_var.get() == 'light' else '浅色', _toggle_reader_theme)
+                    reader_theme_btn.pack(side="left", padx=(2, 1))
+                    # 字体按钮点开可搜索列表(原Menubutton逐个翻找太慢)
+                    reader_font_btn = _reader_bar_label(reader_bar, "", lambda: _open_reader_font_picker(reader_font_btn))
+                    reader_font_btn.configure(textvariable=reader_font_var, padx=3)
+                    reader_font_btn.pack(side="left", padx=(2, 0))
+                    _reader_bar_label(reader_bar, "▾", lambda: _open_reader_font_picker(reader_font_btn),
+                                      fg="#8A8A8A").pack(side="left", padx=(0, 1))
+                    _reader_bar_label(reader_bar, "A-", lambda: _change_reader_size(-1)).pack(side="left")
+                    tk.Label(reader_bar, textvariable=reader_size_var, bg="#F0F0F0", fg="#555555",
+                             width=2, padx=0, pady=0).pack(side="left", padx=1)
+                    _reader_bar_label(reader_bar, "A+", lambda: _change_reader_size(1)).pack(side="left")
+                    spacing_btn = _reader_bar_label(reader_bar, "", _cycle_reader_spacing)
+                    spacing_btn.configure(textvariable=reader_spacing_var, padx=3)
+                    spacing_btn.pack(side="left", padx=(3, 0))
+                    ratio_btn = _reader_bar_label(reader_bar, "", _cycle_reader_img_ratio)
+                    ratio_btn.configure(textvariable=reader_img_ratio_var, padx=3)
+                    ratio_btn.pack(side="left", padx=(2, 0))  # 图片高度占比(占阅读窗高度的比例)
+                    if floating:
+                        drag_area = tk.Label(reader_bar, text="阅读", bg="#F0F0F0", fg="#8A8A8A", anchor="w", padx=4, pady=0)
+                        drag_area.pack(side="left", fill="x", expand=True)
+                    else:
+                        drag_area = tk.Frame(reader_bar, bg="#F0F0F0", bd=0, highlightthickness=0)  # 停靠态: 空白区按住拖动整组
+                        drag_area.pack(side="left", fill="both", expand=True)  # 必须撑满栏高: fill="x"时空Frame高度为0 根本按不到
+                    reader_layout_btn = _reader_bar_label(reader_bar, "停靠" if floating else "弹出",
+                                                          lambda: _set_reader_layout('docked' if floating else 'float'))
+                    reader_layout_btn.pack(side="right", padx=(2, 1))
+                    reader_pin_btn = _reader_bar_label(reader_bar, "置顶", _toggle_reader_pin)  # 停靠/浮窗都保留置顶
+                    reader_pin_btn.pack(side="right", padx=(2, 1))
+                    reader_close_btn = None  # 停靠/浮窗都不需要关闭按钮: 用工具条的"阅读模式"开关关闭
+                    if reader_state.get('pinned'):  # 记忆是置顶态: 建窗即点亮按钮(实际topmost在建窗后设置)
+                        reader_pin_btn.config(bg="#0078D4", fg="white")
+                    # ===== Canvas 自绘阅读区 =====
+                    # 旧方案: tk.Text + 每条注音内嵌 Frame/Label -> 每条注音 3 个 HWND,
+                    #         正文与注音分属两个渲染器, 内嵌窗口位置由 Tk idle 回调后才算,
+                    #         首帧必然错位(闪烁/跳动), 只能靠递归冻结 HWND 树硬压
+                    # 新方案: 单个 Canvas, 正文/注音/图片全是 item, 同一趟绘制 -> 同帧同位置
+                    reader_cv = tk.Canvas(parent,
+                                          bg=READER_THEMES.get(reader_theme_var.get(), READER_THEMES['light'])[0],
+                                          highlightthickness=0, bd=0)
+                    rsv = ttk.Scrollbar(parent, command=reader_cv.yview)
+                    reader_cv.config(yscrollcommand=lambda f, l: cview.on_yscroll(f, l))
+                    rsv.pack(side="right", fill="y", expand=0)
+                    reader_cv.pack(side="bottom", fill="both", expand=1)
+                    _reader_fonts = _reader_make_fonts()
+                    cview = CanvasReader(reader_cv, LayoutEngine(build_styles(**_reader_fonts)),
+                                         ReaderTheme(), _reader_fonts, pad_x=14, pad_y=4)
+                    try:
+                        cview.line_spacing = float(self._reader_settings.get('spacing', 1.0) or 1.0)
+                    except Exception:
+                        cview.line_spacing = 1.0
+                    cview.scrollbar = rsv
+                    # 注: 图片改为开窗即解码, 不走按需(按需容易出不了图)
+                    reader_cv.bind("<Button-1>", _reader_press, add="+")
+                    # 阅读窗拖拽选区过程持续反同步到源码(否则途中源码只停在起始字符)
+                    reader_cv.bind("<B1-Motion>", _reader_motion_sync, add="+")
+                    reader_cv.bind("<ButtonRelease-1>", _reader_release, add="+")
+                    reader_cv.bind("<MouseWheel>", _reader_wheel, add="+")
+                    reader_cv.bind("<Configure>", _place_sash_cover, add="+")
+                    # 键盘滚动: 上下逐行、PgUp/PgDn整页(Canvas 没有插入点, 无需拦截)
+                    def _reader_scroll(delta, unit='units'):
+                        try:
+                            if unit == 'pages': cview.scroll_pages(delta)
+                            else: cview.scroll_lines(delta)
+                        except tk.TclError: pass
+                        return 'break'
+                    reader_cv.bind("<Up>", lambda e: _reader_scroll(-1))
+                    reader_cv.bind("<Down>", lambda e: _reader_scroll(1))
+                    reader_cv.bind("<Prior>", lambda e: _reader_scroll(-1, 'pages'))
+                    reader_cv.bind("<Next>", lambda e: _reader_scroll(1, 'pages'))
+                    # 停靠态阅读窗是不抢焦点的独立Toplevel: 画布拿不到键盘焦点时
+                    # 快捷键(上下/翻页)会直接落到预览窗。这里把同一套键绑到阅读窗顶层,
+                    # 只要焦点在阅读窗内(含画布/工具栏)都能滚动阅读区。
+                    try:
+                        _rtop = parent.winfo_toplevel()
+                        _rtop.bind("<Up>", lambda e: _reader_scroll(-1), add="+")
+                        _rtop.bind("<Down>", lambda e: _reader_scroll(1), add="+")
+                        _rtop.bind("<Prior>", lambda e: _reader_scroll(-1, 'pages'), add="+")
+                        _rtop.bind("<Next>", lambda e: _reader_scroll(1, 'pages'), add="+")
+                    except tk.TclError:
+                        pass
+                    # 按钮栏不抢焦点: 点它不会触发<FocusIn>, 必须逐控件绑定才能把整组前置
+                    def _bind_raise_tree(w, cb):
+                        w.bind("<Button-1>", lambda e: cb(), add="+")
+                        for c in w.winfo_children():
+                            _bind_raise_tree(c, cb)
+                    if floating:
+                        _bind_reader_drag(reader_bar, drag_area)
+                        _bind_raise_tree(reader_bar, _raise_reader_float)  # 浮窗: 点工具栏把浮窗本身调上前
+                    else:
+                        _bind_reader_dock_drag(drag_area)  # 与主窗停靠工具栏空白拖动同一套: 拖预览窗, 阅读窗/主窗跟着贴合
+                        _bind_raise_tree(reader_bar, _raise_reader_group)  # 停靠窗: 点工具栏激活预览窗整组
+                    parent.bind("<Configure>", lambda e: _schedule_reader_resize(), add="+")
+                    _apply_reader_style()
+
+                def _bind_reader_drag(bar, drag_area):
+                    drag = {"x": 0, "y": 0, "gx": 0, "gy": 0}
+                    def _start(e):
+                        drag.update(x=e.x_root, y=e.y_root, gx=reader_float.winfo_x(), gy=reader_float.winfo_y())
+                    def _move(e):
+                        if reader_float is None or not reader_float.winfo_exists(): return
+                        reader_float.geometry(f"+{drag['gx'] + e.x_root - drag['x']}+{drag['gy'] + e.y_root - drag['y']}")
+                    drag_area.bind("<ButtonPress-1>", _start)
+                    drag_area.bind("<B1-Motion>", _move)
+
+                def _bind_reader_dock_drag(drag_area):
+                    """停靠态按钮栏空白拖动: 拖的是预览窗(整组一起移动), 与主窗停靠态工具栏空白拖动同一逻辑"""
+                    st = {"on": False, "px": 0, "py": 0, "gx": 0, "gy": 0}
+                    def _start(e):
+                        if win is None or not win.winfo_exists(): return None
+                        try:
+                            m = re.match(r"\d+x\d+\+(-?\d+)\+(-?\d+)", win.geometry())  # 外框坐标(客户区会差边框)
+                            gx, gy = (int(m.group(1)), int(m.group(2))) if m else (win.winfo_x(), win.winfo_y())
+                            st.update(on=True, px=e.x_root, py=e.y_root, gx=gx, gy=gy)
+                        except Exception:
+                            return None
+                        return None  # 不吞事件: 让窗口级<Button-1>继续把整组前置
+                    def _move(e):
+                        if not st["on"]: return None
+                        if win is None or not win.winfo_exists():
+                            st["on"] = False; return None
+                        try:
+                            win.geometry(f"+{st['gx'] + e.x_root - st['px']}+{st['gy'] + e.y_root - st['py']}")
+                        except Exception: pass
+                        return "break"
+                    def _end(_e):
+                        if not st["on"]: return None
+                        st["on"] = False
+                        return "break"
+                    drag_area.bind("<ButtonPress-1>", _start)
+                    drag_area.bind("<B1-Motion>", _move)
+                    drag_area.bind("<ButtonRelease-1>", _end)
+
+                def _install_reader_resize(fw):
+                    rs = {"mode": None, "x": 0, "y": 0, "w": 0, "h": 0, "gx": 0, "gy": 0}
+                    def _start(e, mode):
+                        rs.update(mode=mode, x=e.x_root, y=e.y_root, gx=fw.winfo_x(), gy=fw.winfo_y(),
+                                  w=fw.winfo_width(), h=fw.winfo_height())
+                    def _move(e):
+                        if not rs["mode"] or not fw.winfo_exists(): return
+                        dx, dy = e.x_root - rs["x"], e.y_root - rs["y"]
+                        x, y, w, h = rs["gx"], rs["gy"], rs["w"], rs["h"]
+                        if 'e' in rs["mode"]: w = max(300, w + dx)
+                        if 's' in rs["mode"]: h = max(220, h + dy)
+                        if 'w' in rs["mode"]:
+                            nw = max(300, w - dx); x += w - nw; w = nw
+                        if 'n' in rs["mode"]:
+                            nh = max(220, h - dy); y += h - nh; h = nh
+                        sw, sh = fw.winfo_screenwidth(), fw.winfo_screenheight()
+                        x, y = max(0, min(x, sw - w)), max(0, min(y, sh - h))
+                        fw.geometry(f"{w}x{h}+{x}+{y}")
+                    specs = (("n", "size_ns", dict(x=1, y=1, relwidth=1, width=-2, height=4)),
+                             ("s", "size_ns", dict(x=1, rely=1.0, y=-5, relwidth=1, width=-2, height=4)),
+                             ("w", "size_we", dict(x=1, y=1, relheight=1, height=-2, width=4)),
+                             ("e", "size_we", dict(relx=1.0, x=-5, y=1, relheight=1, height=-2, width=4)),
+                             ("nw", "size_nw_se", dict(x=1, y=1, width=6, height=6)),
+                             ("ne", "size_ne_sw", dict(relx=1.0, x=-7, y=1, width=6, height=6)),
+                             ("sw", "size_ne_sw", dict(x=1, rely=1.0, y=-7, width=6, height=6)),
+                             ("se", "size_nw_se", dict(relx=1.0, rely=1.0, x=-7, y=-7, width=6, height=6)))
+                    for mode, cursor, geo in specs:
+                        grip = tk.Frame(fw, bg="#F0F0F0", cursor=cursor, bd=0, highlightthickness=0)
+                        grip.place(**geo)
+                        grip.bind("<ButtonPress-1>", lambda e, m=mode: _start(e, m))
+                        grip.bind("<B1-Motion>", _move)
+
+                def _build_reader_float():
+                    """构建无标题阅读浮窗: 先withdraw建好并渲染, 内容就绪后再由_reveal_reader_float显示"""
+                    nonlocal reader_host, reader_float, reader_pane
+                    fw = tk.Toplevel(win); fw.withdraw()
+                    rw = int(self.win_size._states.get('reader_sash') or 0) if self.win_size else 0
+                    rw = max(360, rw) if rw > 0 else max(360, int(win.winfo_width() * 0.45))
+                    default = f"{rw}x{max(300, win.winfo_height())}+{win.winfo_rootx() + win.winfo_width() - 20}+{win.winfo_rooty()}"
+                    hint_w = rw
+                    hint_h = max(300, win.winfo_height())
+                    if self.win_size:
+                        rec = self.win_size.setup(fw, "reader_float", default)  # 应用上次记忆的位置/大小(不做级联偏移)
+                        fw.bind('<Configure>', rec, add='+')  # 拖动/拉伸后防抖记录, 下次弹窗原位原尺寸
+                        m = re.match(r"(\d+)x", self.win_size._states.get('reader_float') or '')
+                        if m: hint_w = max(280, int(m.group(1)))  # 按记忆宽度渲染, 首帧就按最终宽度换行
+                        mh = re.match(r"\d+x(\d+)", self.win_size._states.get('reader_float') or '')
+                        if mh: hint_h = max(260, int(mh.group(1)))  # 高度也按记忆值: 图片规格按阅读窗高算, 首帧就按最终高度取图
+                    fw.overrideredirect(True)
+                    fw.configure(bg="#000000")
+                    border = tk.Frame(fw, bg="#000000", bd=0, highlightthickness=0)
+                    border.pack(fill="both", expand=True)
+                    pane = tk.Frame(border, bg="#F0F0F0", bd=0, highlightthickness=0)
+                    pane.pack(fill="both", expand=True, padx=1, pady=1)  # 1px黑边
+                    reader_host, reader_float, reader_pane = fw, fw, pane
+                    reader_state['pinned'] = bool(self._reader_settings.get('pinned', True))  # 弹出态: 未手动切换过则默认置顶, 用户取消过就保持取消(与停靠态共享同一记忆)
+                    _build_reader_widgets(pane, True)
+                    _install_reader_resize(fw)
+                    _float_pin_set(fw, reader_state, "pinned", reader_state['pinned'], reader_pin_btn)
+                    _reader_dock['float'] = fw  # 同步给外层层级逻辑(浮窗是预览函数局部变量, 外层看不到)
+                    _reader_dock['float_pin'] = bool(reader_state['pinned'])
+                    # 浮窗沿用主窗口的窗口逻辑: 不挂owner(有owner就不进任务栏), 显式登记任务栏/Alt+Tab条目
+                    _win_set_taskbar(fw, topmost=reader_state['pinned'])
+                    fw.bind("<Escape>", lambda e: _close_reader())
+                    return hint_w - 4, hint_h - 30  # 扣掉1px黑边×2与按钮栏高度
+
+                def _reveal_reader_float():
+                    """内容已渲染: 一次性显示浮窗(不再有空白首帧/尺寸跳变)"""
+                    fw = reader_float
+                    if fw is None or not fw.winfo_exists(): return
+                    # 同停靠态: 先定位再显示, 避免首帧停在文件开头
+                    try: _restore_reader_disp(_reader_target_disp())
+                    except Exception: pass
+                    fw.deiconify(); fw.lift()
+                    # 关键: 内嵌ruby窗口映射前都是1x1@(0,0), 只有完整update()才会跑Tk的idle几何回调把它们
+                    # 定位到正文位置。用update()而非update_idletasks(): 它在paint事件之前先跑idle, 首帧即最终布局,
+                    # 不会出现"ruby先在左上角闪一下再合并进正文"
+                    try: fw.update_idletasks()
+                    except tk.TclError: pass
+                    # 首帧宽度即最终宽度, 回填render_w后150ms的<Configure>防抖不会再整篇重建一次
+                    try:
+                        if reader_cv is not None and reader_cv.winfo_width() > 100:
+                            reader_state['render_w'] = reader_cv.winfo_width()
+                    except Exception: pass
+                    # Tk在首次映射overrideredirect窗口时会重建HWND(之前设置的样式全丢): 映射后再登记任务栏并重试
+                    _t = bool(reader_state.get('pinned'))  # 置顶按共享记忆(用户取消过就保持不置顶)
+                    def _taskbar_again(w=fw, t=_t):
+                        if not w.winfo_exists(): return
+                        _win_set_taskbar(w, topmost=t)
+                    _taskbar_again()
+                    fw.after(120, _taskbar_again)
+                    fw.after(300, _taskbar_again)
+
+                def _reader_sash_index():
+                    panes = [str(p) for p in pw.panes()]
+                    try: return panes.index(str(reader_host)) - 1
+                    except Exception: return None
+
+                def _reader_sash_metrics():
+                    """计算阅读区停靠分割线的安全位置; 布局未完成/空间不足返回None"""
+                    idx = _reader_sash_index()
+                    if idx is None or idx < 0: return None
+                    w = pw.winfo_width()
+                    if w <= 1: return None
+                    panes = [str(p) for p in pw.panes()]
+                    desired = reader_dock_state.get('desired_w') or 0
+                    if desired <= 0:
+                        desired = int(self.win_size._states.get('reader_sash') or 0) if self.win_size else 0
+                    if desired <= 0: desired = int(_dock.get('w') or 0)
+                    desired = max(280, desired)
+                    left_w = 0
+                    if len(panes) >= 3 and panes[0] != panes[idx]:
+                        left_w = pw.nametowidget(panes[0]).winfo_width()
+                    min_x = (left_w + 2 if left_w > 1 else 0) + 200  # 源码区至少保留200px 不被阅读区挤成0
+                    max_x = w - 280 - 2                             # 阅读区至少保留280px
+                    if max_x < min_x: return None
+                    sash_x = max(min_x, min(max_x, w - desired - 2))
+                    return idx, sash_x
+
+                def _reader_width_now():
+                    idx = _reader_sash_index()
+                    if idx is None or idx < 0: return None
+                    panes = [str(p) for p in pw.panes()]
+                    if len(panes) <= idx + 1: return None
+                    return pw.nametowidget(panes[idx + 1]).winfo_width()
+
+                def _restore_reader_sash(n=0):
+                    """按期望宽度摆放阅读区分割线; 预览窗尚未完成布局时退避重试(否则按临时宽度算出的
+                    绝对位置会一直留着, 窗口放大后源码区被阅读区覆盖)"""
+                    _pf = _reader_prof
+                    _t0 = time.perf_counter() if _pf else 0
+                    try:
+                        if reader_host is None: return  # 阅读区已销毁: 不再空转重试
+                        m = _reader_sash_metrics()
+                        if m is None:
+                            if n < 40: win.after(50, lambda: _restore_reader_sash(n + 1))
+                            return
+                        idx, sash_x = m
+                        pw.sash_place(idx, sash_x, 0)
+                        _place_sash_cover()
+                    except Exception: pass
+                    finally:
+                        if _pf: print(f'[prof] restore_sash n={n} {(time.perf_counter()-_t0)*1000:.0f}ms')
+
+                def _enforce_reader_sash(tries=0):
+                    """停靠后校验一次分割线位置: 布局正常时不做任何动作(每次sash_place都会让两栏整屏重排)"""
+                    _pf = _reader_prof
+                    _t0 = time.perf_counter() if _pf else 0
+                    try:
+                        if reader_host is None or reader_dock_state.get('drag'): return
+                        desired = int(reader_dock_state.get('desired_w') or 0)
+                        if desired <= 0:
+                            reader_dock_state['mounting'] = False; return
+                        rw = _reader_width_now()
+                        if rw is None:
+                            if tries < 6: win.after(80, lambda: _enforce_reader_sash(tries + 1))
+                            else: reader_dock_state['mounting'] = False
+                            return
+                        if abs(rw - desired) > 8:
+                            _restore_reader_sash()
+                        else:
+                            _place_sash_cover()
+                        reader_dock_state['mounting'] = False
+                    except Exception: pass
+                    finally:
+                        if _pf: print(f'[prof] enforce_sash tries={tries} {(time.perf_counter()-_t0)*1000:.0f}ms')
+
+                def _guard_reader_sash(_e=None):
+                    """窗口尺寸变化后校验停靠布局: 源码区/阅读区被压缩或阅读区偏离期望宽度时重新摆放
+                    合并成一次延迟校正: 停靠瞬间/拖动分割线时会连续触发多次Configure"""
+                    if reader_dock_state.get('drag') or reader_dock_state.get('mounting'): return
+                    idx = _reader_sash_index()
+                    if idx is None or idx < 0: return
+                    try:
+                        panes = [str(p) for p in pw.panes()]
+                        if len(panes) <= idx + 1: return
+                        src = pw.nametowidget(panes[idx]); rdr = pw.nametowidget(panes[idx + 1])
+                        desired = int(reader_dock_state.get('desired_w') or 0)
+                        src_w, rdr_w = src.winfo_width(), rdr.winfo_width()
+                        if src_w >= 160 and rdr_w >= 280 and (desired <= 0 or abs(rdr_w - desired) <= 8): return
+                        if reader_dock_state.get('guard_after') is not None: return
+                        if _reader_prof: print(f'[prof] guard fires src={src_w} rdr={rdr_w} desired={desired}')
+                        def _apply():
+                            reader_dock_state['guard_after'] = None
+                            if reader_dock_state.get('drag'): return
+                            _restore_reader_sash()
+                        reader_dock_state['guard_after'] = win.after(80, _apply)
+                    except Exception: pass
+
+
+                def _save_reader_sash(_e=None):
+                    idx = _reader_sash_index()
+                    if idx is None: return
+                    try:
+                        w = max(280, pw.winfo_width() - pw.sash_coord(idx)[0])
+                        self.win_size._states['reader_sash'] = str(w)
+                        reader_dock_state['desired_w'] = w
+                    except Exception: pass
+
+                def _place_reader_dock(_e=None):
+                    """贴合: 左缘贴预览窗可见右缘, 上/下与预览窗外框对齐(与主窗停靠共用偏差缓存)。
+                    只做算术+geometry, 拖动/缩放预览窗时每帧只花几十微秒(与主窗停靠同手感)"""
+                    fw = reader_win
+                    if fw is None or not fw.winfo_exists(): return
+                    if not win.winfo_exists(): return
+                    if reader_dock_state.get('drag'): return  # 拖宽度时几何由拖拽方控制
+                    try:
+                        ww, wh = win.winfo_width(), win.winfo_height()
+                        if ww <= 1 or wh <= 1: return  # 预览窗尚未映射: 等Configure再来
+                        if _preview_maxed(win):
+                            # 预览窗最大化: 右侧没有可贴的空间 → 交给最大化监视自动弹出为浮窗
+                            # (不再直接withdraw隐藏, 还原后自动回停靠)
+                            _reader_max_watch()
+                            return
+                        if (ww, wh) != (_dock_geo["w"], _dock_geo["h"]):
+                            _refresh_dock_geo(win)
+                        x = win.winfo_rootx() + ww
+                        y = win.winfo_rooty() + _dock_geo["tp"]
+                        h = max(220, wh + _dock_geo["bh"])
+                        dw = max(280, int(reader_dock_state.get('desired_w') or 280))
+                        # 这里只算位置: 层级由_apply_z_order统一维护(跟随回调动z序会和置顶按钮互相覆盖)
+                        if (fw.winfo_rootx(), fw.winfo_rooty(), fw.winfo_width(), fw.winfo_height()) != (x, y, dw, h):
+                            fw.geometry(f"{dw}x{h}+{x}+{y}")
+                    except Exception: pass
+
+                def _install_reader_dock_resize(fw):
+                    """停靠阅读窗只留右缘4px可拖(调宽度); 高度/位置完全跟随预览窗"""
+                    st = {"on": False, "x": 0, "w": 0}
+                    grip = tk.Frame(fw, bg="#F0F0F0", cursor="size_we", bd=0, highlightthickness=0)
+                    grip.place(relx=1.0, x=-4, y=1, width=4, relheight=1.0, height=-2)
+                    grip.lift()
+                    def _sync_reserved(w):
+                        # 主窗停靠时让位宽度 = 阅读窗宽度: 拖动中即时更新, 主窗跟着右移不重叠
+                        if _dock.get('on') and _dock.get('reserved_for') == str(win):
+                            _dock['reserved'] = max(0, int(w))
+                    def _press(e):
+                        st.update(on=True, x=e.x_root, w=fw.winfo_width())
+                        reader_dock_state['drag'] = True
+                    def _move(e):
+                        if not st["on"] or not fw.winfo_exists(): return
+                        nw = max(280, st["w"] + e.x_root - st["x"])
+                        if nw == fw.winfo_width(): return
+                        reader_dock_state['desired_w'] = nw
+                        fw.geometry(f"{nw}x{fw.winfo_height()}+{fw.winfo_rootx()}+{fw.winfo_rooty()}")
+                        _sync_reserved(nw)
+                        if _dock.get('on'): _place_docked()
+                    def _release(e):
+                        if not st["on"]: return
+                        st["on"] = False
+                        reader_dock_state['drag'] = False
+                        w = max(280, int(reader_dock_state.get('desired_w') or 0))
+                        if self.win_size: self.win_size._states['reader_sash'] = str(w)
+                        _sync_reserved(w)
+                        _place_docked()  # 主窗停靠时跟着右移: 不留缝不重叠
+                    grip.bind("<ButtonPress-1>", _press)
+                    grip.bind("<B1-Motion>", _move)
+                    grip.bind("<ButtonRelease-1>", _release)
+
+                def _build_reader_dock():
+                    """构建停靠阅读区: 与主窗停靠同款的无标题贴合窗口(贴预览窗右缘, 并列不重叠),
+                    不占预览窗面积; 宽度取主窗停靠时的宽度, 内容渲染完成后再由_mount_reader_dock显示"""
+                    nonlocal reader_host, reader_float, reader_pane, reader_win
+                    reader_dock_state['dock_w'] = int(_dock.get('w') or 0) if _dock.get('on') else 0
+                    expand_w = reader_dock_state['dock_w'] or (int(self.win_size._states.get('reader_sash') or 0) if self.win_size else 0)
+                    desired_w = max(280, int(expand_w or 280))
+                    reader_dock_state['desired_w'] = desired_w
+                    _reader_dock['active'] = True  # 从此刻起主窗不得再停靠到同一右缘(否则两窗完全重叠)
+                    _suspend_main_dock()  # 宽度算好后再让主窗右移(仅平移, 不切形态/不重建窗口)
+                    fw = tk.Toplevel(win)
+                    fw.withdraw()  # 先隐藏建好: 内容就绪再显示, 避免空白闪一帧
+                    fw.overrideredirect(True)
+                    fw.configure(bg="#8C8C8C")  # 1px边框: 贴靠时与其他窗口边界可辨
+                    border = tk.Frame(fw, bg="#8C8C8C", bd=0, highlightthickness=0)
+                    border.pack(fill="both", expand=True)
+                    pane = tk.Frame(border, bg="#F0F0F0", bd=0, highlightthickness=0)
+                    pane.pack(fill="both", expand=True, padx=(0, 1), pady=(1, 1))  # 左缘紧贴预览窗: 不留边框
+                    reader_host, reader_float, reader_pane, reader_win = pane, None, pane, fw
+                    _reader_dock['win'] = fw  # 同步给外层贴合/置顶逻辑(reader_win 是本函数局部变量)
+                    _reader_dock['owner'] = win  # 它贴靠的预览窗: 外层整组置顶时要按这个窗口重挂owner
+                    reader_dock_state['owner'] = win  # 记录所有者窗口: 置顶切换/层级重挂都要用到
+                    reader_state['pinned'] = bool(self._reader_settings.get('pinned'))  # 停靠态: 置顶按记忆按钮(与浮窗默认置顶分开)
+                    _build_reader_widgets(pane, False)
+                    _install_reader_dock_resize(fw)
+                    # 停靠态"整组置顶": 阅读区与隔壁代码区(预览窗/主窗)一起置顶, 否则只有阅读区在最前、代码区被别的窗口盖住
+                    _grp = _grp_top()
+                    _win_set_owner(fw, win, topmost=_grp)
+                    _win_set_topmost(win, _grp)
+                    fw.bind("<Escape>", lambda e: _close_reader())
+
+                def _mount_reader_dock():
+                    """内容已渲染: 一次性贴合到预览窗右缘并显示(首帧即最终布局, 无分步重排)"""
+                    fw = reader_win
+                    if fw is None or not fw.winfo_exists(): return
+                    reader_dock_state['mounting'] = False
+                    _place_reader_dock()
+                    # 先定位到目标位置再显示: 否则deiconify那一帧在文件开头, 随后after_idle再滚过去(肉眼可见地"先跳到开头")
+                    try: _restore_reader_disp(_reader_target_disp())
+                    except Exception: pass
+                    try: fw.deiconify()
+                    except tk.TclError: pass
+                    # 完整update(): 先跑Tk idle几何回调把ruby窗口定位到正文位置, 再让paint落屏 → 首帧即最终布局
+                    try: fw.update_idletasks()
+                    except tk.TclError: pass
+                    # 首帧宽度即最终宽度: 记下真实宽度, 挂载后的<Configure>防抖就不会再把整篇重建一次(首次打开不再二次跳动)
+                    try:
+                        if reader_cv is not None and reader_cv.winfo_width() > 100:
+                            reader_state['render_w'] = reader_cv.winfo_width()
+                    except Exception: pass
+                    # Tk首次映射overrideredirect窗口会重建HWND, 建窗时挂的owner(以及WS_EX_TOPMOST)全部丢失:
+                    # 丢了owner的WS_POPUP不再跟随预览窗的z序组, 停靠后会被其他窗口压住(表现为"显示了程序主窗口")
+                    def _relayer(w=fw):
+                        if w is None or not w.winfo_exists(): return
+                        # 置顶态每次重试时现取: 用户可能在这120/300ms内刚点了置顶按钮, 用建窗时的快照会把它覆盖回旧值
+                        t = _grp_top()
+                        _win_set_owner(w, reader_dock_state.get('owner') or win, topmost=t)
+                        # 整组置顶: 隔壁代码区(预览窗)同步同一个置顶态, 否则只有阅读区在最前
+                        try:
+                            _ow = reader_dock_state.get('owner') or win
+                            if _ow is not None and _ow.winfo_exists(): _win_set_topmost(_ow, t)
+                        except Exception: pass
+                        # 层级调整(SetWindowPos)会把Tk待生效的几何请求作废: 必须在层级操作之后重发一次定位,
+                        # 否则首帧挂载时窗口会停在映射初始位置(0,0), 直到预览窗下一次Configure(拖动)才归位
+                        _place_reader_dock()
+                    _relayer()
+                    fw.after(120, _relayer)  # 与主窗停靠同款: 三次重试确保owner/topmost稳定
+                    fw.after(300, _relayer)
+                    if not reader_dock_state.get('follow_bound'):
+                        reader_dock_state['follow_bound'] = True
+                        # 跟随预览窗移动/缩放: 每帧只做算术, 与主窗停靠同一套即时贴合
+                        reader_dock_state['follow_ids'] = [(seq, win.bind(seq, _place_reader_dock, add='+'))
+                                                           for seq in ('<Configure>', '<Map>')]
+                    if not reader_dock_state.get('layer_bound'):
+                        reader_dock_state['layer_bound'] = True
+                        # 点阅读窗工具栏(Label)不会触发系统激活, 显式激活保证键盘焦点留在阅读区(翻页键有效);
+                        # 层级/置顶位一律不动: 由系统正常前置, 只受置顶按钮控制
+                        reader_dock_state['layer_ids'] = [(seq, fw.bind(seq, lambda e: _raise_reader_group(), add='+'))
+                                                          for seq in ('<Button-1>',)]
+                    if _dock.get('on'): _place_docked()  # 主窗停靠时跟随阅读窗右缘
+
+                def _raise_reader_group():
+                    """停靠阅读窗: 激活自身(键盘焦点留在阅读区, 上下/翻页键才有效);
+                    自身点亮置顶时提到置顶层最前(点亮即提级的自然延伸); 未点亮则层级一律不动"""
+                    fw = reader_win
+                    if fw is None or not fw.winfo_exists(): return
+                    _win_activate(fw)
+                    _apply_z_order('reader')
+
+                def _raise_reader_float():
+                    """浮窗阅读窗: 点击工具栏子控件(Label)不会触发系统激活, 显式激活保证键盘焦点在阅读区;
+                    自身点亮置顶时提到置顶层最前"""
+                    fw = reader_float
+                    if fw is None or not fw.winfo_exists(): return
+                    _win_activate(fw)
+                    _apply_z_order('reader')
+
+                def _destroy_reader_host():
+                    nonlocal reader_host, reader_float, reader_pane, reader_bar, reader_cv, cview, rsv, reader_win
+                    nonlocal reader_theme_btn, reader_font_btn, reader_layout_btn, reader_pin_btn, reader_close_btn
+                    if cview is not None:
+                        view_scroll['reader_disp'] = _reader_top_disp()
+                        view_scroll['source_off'] = _source_top_off()  # 记住当时的源码视图: 关闭期间源码被滚动则记忆作废
+                        view_sel['reader'] = _reader_sel_disp()
+                        _clear_reader_images(relayout=False)  # 马上要销毁画布: 不用再整篇重排一遍
+                    old, fl, dw_ = reader_host, reader_float, reader_win
+                    seen = set()
+                    for _w in (fl, dw_, old):
+                        if _w is not None and id(_w) not in seen:
+                            seen.add(id(_w)); _cancel_pending_afters(_w)
+                    for seq, fid in reader_dock_state.get('follow_ids') or []:
+                        try: win.unbind(seq, fid)
+                        except Exception: pass
+                    for seq, fid in reader_dock_state.get('max_ids') or []:
+                        try: win.unbind(seq, fid)
+                        except Exception: pass
+                    for seq, fid in reader_dock_state.get('layer_ids') or []:
+                        try: dw_ and dw_.unbind(seq, fid)
+                        except Exception: pass
+                    if reader_dock_state.get('layout_after') is not None:
+                        try: win.after_cancel(reader_dock_state['layout_after'])
+                        except tk.TclError: pass
+                        reader_dock_state['layout_after'] = None
+                    reader_dock_state.update({'follow_bound': False, 'follow_ids': [],
+                                              'max_bound': False, 'max_ids': [],
+                                              'layer_bound': False, 'layer_ids': [], 'hidden': False})
+                    if reader_resize['after'] is not None:
+                        try: win.after_cancel(reader_resize['after'])
+                        except tk.TclError: pass
+                        reader_resize['after'] = None
+                    reader_dock_state['mounting'] = False
+                    reader_host = reader_float = reader_pane = reader_bar = reader_cv = rsv = None
+                    cview = None
+                    reader_win = None
+                    _reader_dock['win'] = None  # 同步清除: 外层贴合/置顶逻辑不再引用已销毁的阅读窗
+                    _reader_dock['owner'] = None
+                    _reader_dock['float'] = None
+                    _reader_dock['float_pin'] = False
+                    reader_dock_state.pop('owner', None)
+                    reader_theme_btn = reader_font_btn = reader_layout_btn = reader_pin_btn = reader_close_btn = None
+                    if fl is not None:
+                        try: fl.destroy()
+                        except tk.TclError: pass
+                    elif dw_ is not None:
+                        try: dw_.destroy()
+                        except tk.TclError: pass
+                    elif old is not None:
+                        try: old.destroy()
+                        except tk.TclError: pass
+                    _reader_dock['active'] = False  # 阅读窗已销毁: 主窗恢复可停靠(且可回贴)
+                    _resume_main_dock()
+
+                def _reader_max_watch(_e=None):
+                    """预览窗最大化 ↔ 还原: 阅读窗在 停靠/浮窗 之间自动切换。
+                    最大化时预览窗右侧没有可贴空间 → 弹出为浮窗; 还原后自动回停靠。
+                    用户记住的layout偏好不改写, 当前形态由 _show_reader 按最大化状态推导"""
+                    if not reader_mode_var.get(): return
+                    if reader_host is None or reader_dock_state.get('layout_after') is not None: return
+                    try:
+                        if not win.winfo_exists(): return
+                        maxed = _preview_maxed(win)
+                    except Exception: return
+                    want_dock = self._reader_settings.get('layout') == 'docked' and not maxed
+                    if want_dock == (reader_win is not None): return
+                    def _do():
+                        reader_dock_state['layout_after'] = None
+                        if not reader_mode_var.get(): return
+                        _show_reader()
+                    reader_dock_state['layout_after'] = win.after(60, _do)
+
+                def _show_reader():
+                    if _closing['on'] or not cw.winfo_exists(): return
+                    import os as _os, time as _t
+                    _pf = _os.environ.get('READER_PROF')
+                    _t0 = _t.perf_counter()
+                    def _mark(tag):
+                        if _pf: print(f'[prof] {tag} +{(_t.perf_counter()-_t0)*1000:.0f}ms')
+                    if not reader_mode_var.get():
+                        _destroy_reader_host(); _mark('destroy'); return
+                    _destroy_reader_host(); _mark('destroy')
+                    # 先建好容器并完成渲染, 再一次性显示/挂载: 避免"空白窗格→文字→分割线跳动"的闪烁
+                    docked = self._reader_settings.get('layout') == 'docked'
+                    try:
+                        if docked and _preview_maxed(win): docked = False  # 最大化: 右侧无可贴空间 → 浮窗
+                    except Exception: pass
+                    if docked:
+                        _build_reader_dock(); _mark('build dock')
+                        hint = max(200, int(reader_dock_state.get('desired_w') or 280) - 12)
+                        hint_h = max(200, int(win.winfo_height() or 0) - 40)
+                    else:
+                        hint, hint_h = _build_reader_float(); _mark('build float')
+                    _render_reader(reset_scroll=False, width_hint=hint, height_hint=hint_h); _mark('render')
+                    if reader_float is not None: _reveal_reader_float(); _mark('reveal')
+                    elif reader_host is not None: _mount_reader_dock(); _mark('mount')
+                    if not reader_dock_state.get('max_bound'):
+                        # 常驻监视预览窗最大化/还原: 最大化时阅读窗弹出为浮窗, 还原后自动回停靠
+                        reader_dock_state['max_bound'] = True
+                        reader_dock_state['max_ids'] = [(seq, win.bind(seq, _reader_max_watch, add='+'))
+                                                         for seq in ('<Configure>', '<Map>')]
+                    def _land():
+                        if cview is None: return
+                        if view_sel.get('reader'): _reader_set_sel(view_sel['reader'])
+                        _restore_reader_disp(_reader_target_disp())
+                        _mark('land')
+                    win.after_idle(_land)
+
+                def _show_reader_async():
+                    """控件事件回调里切换阅读窗时, 延后到本次事件派发结束再重建窗口。
+                    在事件派发中销毁/重建 Toplevel, Tk 会把当前事件错派给新窗口同序号标签上的绑定
+                    (实测: 点"停靠"按钮会被新停靠窗的 <Escape> 绑定收到 → 阅读窗被意外关闭)"""
+                    try: win.after_idle(_show_reader)
+                    except tk.TclError: pass
+
+                def _set_reader_layout(mode):
+                    self._reader_settings['layout'] = mode
+                    if reader_mode_var.get(): _show_reader_async()
+
+                def _toggle_reader_pin():
+                    if reader_float is not None:
+                        # 弹出态: 切浮窗置顶, 并写回共享记忆(重开/切停靠都按这次选择, 不再被强制点亮)
+                        on = not bool(reader_state.get('pinned'))
+                        self._reader_settings['pinned'] = on
+                        _float_pin_set(reader_float, reader_state, "pinned", on, reader_pin_btn)
+                        _reader_dock['float_pin'] = on
+                        _win_set_taskbar(reader_float, topmost=on)
+                        _apply_z_order('reader')  # 点亮即提级/熄灭则把置顶主窗提回最前(不压浮窗)
+                        return
+                    on = not bool(self._reader_settings.get('pinned'))
+                    self._reader_settings['pinned'] = on
+                    if reader_win is not None:
+                        _float_pin_set(reader_win, reader_state, "pinned", on, reader_pin_btn)
+                        # 统一走整组置顶同步: 阅读区点亮即整组置顶; 主窗按钮仅在停靠形态下代表整组
+                        _apply_top_pair()
+                        if on: _win_activate(reader_win)  # 顺带拿到键盘焦点(翻页键可用)
+                        _apply_z_order('reader')  # 点亮→提到置顶层最前; 熄灭→停靠形态下带内补回预览窗之上
+
+                def _close_reader():
+                    reader_mode_var.set(False)
+                    _show_reader_async()
+
+                def _toggle_reader_mode(defer=False):
+                    if defer: _show_reader_async()
+                    else: _show_reader()
+
+                pw.bind("<ButtonRelease-1>", _save_reader_sash, add="+")
+                _apply_reader_style()
                 # 2px浅灰sash保留原生可拖; 搜索行那一段用面板色覆盖 → 分割线从正文顶部开始, 不通高
                 sash_cover = tk.Frame(body, width=2, bg=_pane_bg, bd=0, highlightthickness=0)
+                reader_sash_cover = tk.Frame(body, width=2, bg=_pane_bg, bd=0, highlightthickness=0)
                 def _place_sash_cover(_e=None):
                     try:
                         if not (pw.winfo_exists() and sash_cover.winfo_exists() and txt.winfo_exists()): return
@@ -1620,7 +3853,18 @@ class ClassList:
                         if x < 0 or y <= 0: return  # 尚未布局: 等下次Configure
                         sash_cover.place(in_=pw, x=x, y=0, width=2, height=y)
                         sash_cover.lift()
-                    except (tk.TclError, ValueError): pass
+                        if reader_host is not None and reader_cv is not None and str(reader_host) in panes:
+                            ridx = panes.index(str(reader_host)) - 1
+                            rx = pw.sash_coord(ridx)[0]
+                            ry = reader_cv.winfo_rooty() - pw.winfo_rooty()
+                            if rx >= 0 and ry > 0:
+                                reader_sash_cover.place(in_=pw, x=rx, y=0, width=2, height=ry)
+                                reader_sash_cover.lift()
+                            else: reader_sash_cover.place_forget()
+                        else: reader_sash_cover.place_forget()
+                    except (tk.TclError, ValueError):
+                        try: reader_sash_cover.place_forget()
+                        except Exception: pass
                 for _w in (pw, right, txt, body, win):
                     _w.bind("<Configure>", _place_sash_cover, add="+")
                 pw.bind("<B1-Motion>", _place_sash_cover, add="+")
@@ -1634,6 +3878,7 @@ class ClassList:
                 txt.tag_config("imgsel", background="#FFF2A8", foreground="#000000", underline=1)  # 当前img src: 只标黄下划线部分
                 txt.tag_config("imgsrc", underline=1)  # 全部img/image src: 常驻下划线(不额外标灰/标色)
                 txt.tag_config("curimg", background="#FFC864", foreground="#000000", underline=1)  # 搜索当前标∩图片src: 橙黄混色 两者都可辨
+                txt.tag_config("sync_cursor", background="#DDEBFF")  # 阅读窗点击后映射到源码的定位字符
                 # 层级(自下而上): tagsel/tagpair(点选蓝) < m/cur(匹配黄/橙) < 标色tag < imgsrc < imgsel < curimg < sel
                 # imghl无样式仅作img点选语义; imgsel盖过搜索匹配与自定义BG色(如[-BG#B7B9FF]<img.*?>)；
                 # 但重叠处用curimg混色盖在imgsel上, 否则gaiji这类落在img src里的匹配被imgsel浅黄吞掉看不见
@@ -1641,6 +3886,7 @@ class ClassList:
                     txt.tag_raise("imgsrc")
                     txt.tag_raise("imgsel")  # 当前src浅黄底 覆盖搜索黄/橙与自定义BG色
                     txt.tag_raise("curimg")  # 搜索当前标与imgsel重叠: 混色最上
+                    txt.tag_raise("sync_cursor")  # 阅读定位字符高于图片/搜索标记
                     txt.tag_raise("sel")     # 手动选中仍最上
                 txt.tag_lower("tagsel", "m"); txt.tag_lower("tagpair", "m")
                 _raise_img_tags()
@@ -2216,8 +4462,10 @@ class ClassList:
                 # 无侧边栏时不弹窗(需双击才弹) —— 单击以目录/正文定位为主, 不打断阅读
                 def _on_text_click(e):
                     content = txt.get("1.0", "end-1c")
-                    s = _select_tag(_tk_to_off(txt.index("@%d,%d" % (e.x, e.y)), content))
+                    off = _tk_to_off(txt.index("@%d,%d" % (e.x, e.y)), content)
+                    s = _select_tag(off)
                     _mark_imgsel()
+                    win.after_idle(lambda o=off: _sync_reader_from_source(o))  # 点击同步: 源码→阅读窗
                     if s and s[4] in ("img", "image"):
                         try:
                             panel_ok = (toc.get("mode") == "docked" and imgv.get("pcanvas") is not None
@@ -2233,6 +4481,20 @@ class ClassList:
                     if e.keysym not in _MOD_KEYS: _clear_tagsel()
                     _sync_dirty_mark()
                 txt.bind("<Button-1>", _on_text_click, add="+")
+                # 源码内容版本号: 阅读窗同步/几何记忆等只需知道"有没有编辑过", 避免每次事件都拉全文比对
+                def _on_src_modified(e=None):
+                    try:
+                        if txt.edit_modified():
+                            txt.edit_modified(False)  # 复位(会再触发一次<<Modified>>, 那时flag已是False直接跳过)
+                            state['src_rev'] = int(state.get('src_rev') or 0) + 1
+                    except tk.TclError: pass
+                txt.bind("<<Modified>>", _on_src_modified, add="+")
+                # 拖拽选区的过程同步: 只靠ButtonRelease的话拖拽途中阅读窗停在起始字符, 松手才一次补齐
+                def _sync_from_pointer(e):
+                    off = _src_off_of(txt.index(f"@{e.x},{e.y}"))
+                    if off is not None: _sync_reader_from_source(off)
+                txt.bind("<B1-Motion>", lambda e: win.after_idle(lambda ev=e: _sync_from_pointer(ev)), add="+")
+                txt.bind("<ButtonRelease-1>", lambda e: win.after_idle(lambda ev=e: _sync_from_pointer(ev)), add="+")
                 txt.bind("<Double-Button-1>", _on_text_dbl)
                 txt.bind("<KeyPress>", _on_text_key, add="+")
                 txt.bind("<Button-3>", _on_text_menu)
@@ -2378,6 +4640,68 @@ class ClassList:
                     rgb = zlib.decompress(blob[8:])
                     return b"P6\n%d %d\n255\n" % (w, h) + rgb
 
+                def _ppm_to_ink(ppm, fg, bg, box=None):
+                    """透明底小图在深色主题下重绘: imgd把透明像素合成为白底, 白底会在深色底上留下白框。
+                    近无彩色的字形图(gaiji): 亮度当墨迹 a=1-亮度/255, 白底->主题底色, 深色字形->主题字色;
+                    彩色小图(图标/彩色插图): a=1-min(r,g,b)/255 保留原色, 只把白底透成主题底色, 不洗成灰度。
+                    box=(tw,th): 在"原尺寸"上先算透明度再盒式缩小 —— 先缩小会把细笔画平均成浅灰,
+                    再按亮度当透明度就等于把笔画擦掉(小字号gaiji会看不见); 先缩透明度则笔画粗细保持。"""
+                    try:
+                        parts = ppm.split(b"\n", 3)
+                        w, h = map(int, parts[1].split())
+                        px = parts[3]
+                        fr, fgr, fb = (int(fg[0:2], 16), int(fg[2:4], 16), int(fg[4:6], 16))
+                        br, bgr, bb = (int(bg[0:2], 16), int(bg[2:4], 16), int(bg[4:6], 16))
+                        tw, th = box if box else (w, h)
+                        tw = min(w, max(1, tw)); th = min(h, max(1, th))
+                        r, g, b = px[0::3], px[1::3], px[2::3]   # C级切片, 不逐像素判断
+                        if r == g == b:
+                            al = r.translate(_INV255)
+                            colorful = False
+                        else:
+                            # 采样1/8像素判断彩度: 深色gaiji常带轻微色调(如(46,38,35)),
+                            # 按"保留原色"渲染会在深色底上消失, 必须按墨迹重绘
+                            ns = (len(r) + 7) // 8
+                            sat = 0
+                            for i in range(0, len(r), 8):
+                                v = max(r[i], g[i], b[i]) - min(r[i], g[i], b[i])
+                                if v > 32: sat += 1
+                            colorful = sat * 50 > ns
+                            al = bytes(map(min, r, g, b)).translate(_INV255)
+                        if not colorful:
+                            # 字形图(gaiji): alpha = 255-最深通道, 缩到目标尺寸后再按主题色合成
+                            # (每通道用translate在C层完成映射, 与原图尺寸无关的开销)
+                            if (tw, th) != (w, h):
+                                al = _ppm_box_avg(al, w, h, tw, th)
+                            n = tw * th
+                            cr = al.translate(bytes(br + (fr - br) * a // 255 for a in range(256)))
+                            cg = al.translate(bytes(bgr + (fgr - bgr) * a // 255 for a in range(256)))
+                            cb = al.translate(bytes(bb + (fb - bb) * a // 255 for a in range(256)))
+                            out = bytearray(n * 3)
+                            out[0::3] = cr
+                            out[1::3] = cg
+                            out[2::3] = cb
+                            return b"P6\n%d %d\n255\n" % (tw, th) + bytes(out)
+                        # 彩色小图: 先把"白底合成色"换算成"主题底色合成色"(每像素一次查表加法), 再盒式缩小
+                        tr = [(255 - br) * a // 255 + br - 255 for a in range(256)]
+                        tg = [(255 - bgr) * a // 255 + bgr - 255 for a in range(256)]
+                        tb = [(255 - bb) * a // 255 + bb - 255 for a in range(256)]
+                        cr = bytes([max(0, min(255, c + tr[a])) for c, a in zip(r, al)])
+                        cg = bytes([max(0, min(255, c + tg[a])) for c, a in zip(g, al)])
+                        cb = bytes([max(0, min(255, c + tb[a])) for c, a in zip(b, al)])
+                        if (tw, th) != (w, h):
+                            cr = _ppm_box_avg(cr, w, h, tw, th)
+                            cg = _ppm_box_avg(cg, w, h, tw, th)
+                            cb = _ppm_box_avg(cb, w, h, tw, th)
+                        n = tw * th
+                        out = bytearray(n * 3)
+                        out[0::3] = cr
+                        out[1::3] = cg
+                        out[2::3] = cb
+                        return b"P6\n%d %d\n255\n" % (tw, th) + bytes(out)
+                    except Exception:
+                        return ppm
+
                 def _ppm_mark_failed(key, failed=True, reason="图片解码失败"):
                     """记录/清除失败原因; 同一zip路径只告警一次(不同规格不刷屏), 原因供画布提示"""
                     with self._ppm_lock:
@@ -2388,16 +4712,16 @@ class ClassList:
                         if need_log: self._ppm_warned.add(key[0])
                     if need_log: logger.warning(f"图片解码失败: {key[0]} - {reason}")
 
-                def _ppm_fail_reason(zp, spec):
+                def _ppm_fail_reason(zp, spec, bg='1E1E1E'):
                     """取该图该规格的失败原因(空串=未失败); 供预览画布显示具体原因"""
                     with self._ppm_lock:
-                        return self._ppm_failed.get((zp, spec), "")
+                        return self._ppm_failed.get((zp, spec, bg), "")
 
-                def _get_ppm(zp, spec, low=False):
+                def _get_ppm(zp, spec, low=False, bg='1E1E1E'):
                     """imgd子命令解码本地图片→P6字节 spec="0"原尺寸/"N"最长边/"WxH"盒式适配(等比缩小仅缩不放)
                     low=True: 预热调用 降子进程优先级(BELOW_NORMAL)给UI现场解码让路
-                    ppm_cache 64MB字节上限 失败None; 背景色取画布深色#1E1E1E(透明像素合成 避免深底白框)"""
-                    key = (zp, spec)
+                    ppm_cache 64MB字节上限 失败None; bg=透明像素合成背景色(阅读浅色主题传FFFFFF)"""
+                    key = (zp, spec, bg)
                     with self._ppm_lock:
                         blob = ppm_cache.get(key)
                         if blob is not None:
@@ -2415,7 +4739,7 @@ class ClassList:
                     try:
                         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
                         if low and os.name == "nt": flags |= 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
-                        r = subprocess.run([str(_IMG_EXE), "imgd", str(local), str(spec), "1E1E1E"],
+                        r = subprocess.run([str(_IMG_EXE), "imgd", str(local), str(spec), bg],
                                            capture_output=True, timeout=30, creationflags=flags)
                     except Exception as ex:
                         _ppm_mark_failed(key, reason=f"imgd调用异常: {ex}"); return None
@@ -2441,20 +4765,29 @@ class ClassList:
                 def _ppm_spec(mode):
                     return "0" if mode == "full" else (mode[1:] if mode.startswith("p") else mode)
 
-                def _ppm_pending(zp, spec):
+                def _ppm_pending(zp, spec, bg='1E1E1E'):
                     with self._ppm_lock:
-                        return (zp, spec) in self._ppm_pending
+                        return (zp, spec, bg) in self._ppm_pending
 
-                def _request_ppm(zp, spec, done):
-                    """缓存未命中时后台解码(不阻塞开窗/切图); 同一(zp,spec)只解一次 完成后回UI线程重绘"""
-                    key = (zp, spec)
+                def _request_ppm(zp, spec, done, bg='1E1E1E'):
+                    """缓存未命中时后台解码(不阻塞开窗/切图); 同一(zp,spec,bg)只解一次 完成后回UI线程重绘"""
+                    key = (zp, spec, bg)
+                    hit = False
                     with self._ppm_lock:
-                        if key in ppm_cache or key in self._ppm_pending or key in self._ppm_failed: return
-                        self._ppm_pending.add(key)
-                        self._ppm_waiters.setdefault(key, []).append((win, done))
+                        if key in ppm_cache:  # 已解码(可能刚被预热线程解完): 也必须回调 否则宿主永远停在占位图
+                            self._ppm_done.append((win, done)); hit = True
+                        elif key in self._ppm_failed: return
+                        else:
+                            waiters = self._ppm_waiters.setdefault(key, [])
+                            if key in self._ppm_pending:  # 已有解码在跑: 只挂新等待者 不再重复起任务
+                                waiters.append((win, done)); return
+                            self._ppm_pending.add(key)
+                            waiters.append((win, done))
+                    _start_ppm_drain()  # 必须有UI线程执行者, 否则完成回调全堆在队列里 图片永远不显示
+                    if hit: return
                     def _task():
                         try:
-                            _get_ppm(zp, spec)
+                            _get_ppm(zp, spec, bg=bg)
                         except Exception as ex:
                             _ppm_mark_failed(key, reason=f"后台解码异常: {ex}")
                         finally:
@@ -2469,54 +4802,524 @@ class ClassList:
                         with self._ppm_lock:  # 关窗时池已shutdown: 撤回等待项 避免残留
                             self._ppm_pending.discard(key); self._ppm_waiters.pop(key, None)
 
+                _drain_key = str(win)
+
+                def _start_ppm_drain():
+                    """确保解码完成回调有UI线程执行者(每个宿主窗口一条轮询链)"""
+                    if _drain_key in self._ppm_drain: return
+                    self._ppm_drain[_drain_key] = True
+                    try:
+                        if win.winfo_exists(): win.after(30, _drain_ppm_done)
+                        else: self._ppm_drain.pop(_drain_key, None)
+                    except Exception:
+                        self._ppm_drain.pop(_drain_key, None)
+
                 def _drain_ppm_done():
                     """UI线程轮询后台解码完成队列: 立即重绘+150ms补绘(宿主可能尚未布局完成)"""
                     with self._ppm_lock:
                         done_items = self._ppm_done[:]
                         self._ppm_done.clear()
+                        more = bool(self._ppm_pending) or bool(self._ppm_done)
                     for w, cb in done_items:
                         try:
-                            if w.winfo_exists():
-                                cb()
-                                w.after(150, cb)  # 延迟补绘: 回调时画布未布局则尺寸守卫跳过
+                            # 回调返回 False 表示宿主尚未布局(尺寸守卫跳过绘制): 才补绘一次
+                            # 成功绘制不再重复回调 否则同一图会触发两次 set_images(多删多建一行 item)
+                            if w.winfo_exists() and cb() is False:
+                                w.after(150, cb)
                         except Exception as ex:
                             logger.warning(f"图片解码完成回调失败: {ex}")
+                    if not more:  # 队列空且没有解码在跑: 停轮询(下次_request_ppm重新启动)
+                        self._ppm_drain.pop(_drain_key, None); return
                     try:
                         if win.winfo_exists(): win.after(80, _drain_ppm_done)
-                    except Exception as ex:
-                        logger.debug(f"图片解码轮询结束: {ex}")
+                        else: self._ppm_drain.pop(_drain_key, None)
+                    except Exception:
+                        self._ppm_drain.pop(_drain_key, None)
 
-                def _img_photo(zp, mode):
-                    """(zp, mode)取PhotoImage: mode="full"(100%原尺寸)/"p<W>x<H>"(盒式等比适配到WxH内 不放大)
+                def _img_photo(zp, mode, bg='1E1E1E', ink=None):
+                    """(zp, mode, bg, ink)取PhotoImage: mode="full"(100%原尺寸)/"p<W>x<H>"(盒式等比适配到WxH内 不放大)
+                    ink=(前景色, 背景色): 透明底小图(gaiji字形)按墨迹重绘, 深色主题下深色字形不会消失
                     缓存命中直接构造PhotoImage; 未命中后台解码后回调重绘(不显示极小临时图 不阻塞开窗)"""
-                    key = (zp, mode)
+                    key = (zp, mode, bg, ink)
                     if key in photos:
                         photos.move_to_end(key); return photos[key]
                     spec = _ppm_spec(mode)
+                    dec_bg = 'FFFFFF' if ink else bg  # 墨迹化按"白底合成"解码, 再由亮度反推透明度
+                    if ink:
+                        # 墨迹化必须按原尺寸解码(先缩透明度再盒式缩小), 否则细笔画被洗成浅灰=看不见
+                        spec, box = "0", _img_spec_dims(mode)
+                    else:
+                        box = None
                     with self._ppm_lock:
-                        cached = (zp, spec) in ppm_cache
-                        failed = (zp, spec) in self._ppm_failed
+                        cached = (zp, spec, dec_bg) in ppm_cache
+                        failed = (zp, spec, dec_bg) in self._ppm_failed
                     if not cached:
-                        if not failed: _request_ppm(zp, spec, _img_repaint)
+                        if not failed: _request_ppm(zp, spec, _img_repaint, dec_bg)
                         return None  # 单图后台解码中/已确认失败: 宿主留空 完成后重绘(失败不再重试)
                     local = _img_local_cached(zp) or _img_local(zp)
                     if local is None: return None
                     ph = None
-                    if mode == "full" and local.suffix.lower() in _IMG_NATIVE:
+                    if not ink and mode == "full" and local.suffix.lower() in _IMG_NATIVE:
                         try: ph = tk.PhotoImage(master=win, file=str(local))
                         except Exception as ex:
                             logger.debug(f"原生图片加载失败，改用imgd结果: {zp} - {ex}")
                             ph = None
                     if ph is None:
-                        data = _get_ppm(zp, spec)  # 命中缓存
+                        data = _get_ppm(zp, spec, bg=dec_bg)  # 命中缓存
                         if data is None: return None
+                        if ink: data = _ppm_to_ink(data, ink[0], ink[1], box)
                         try: ph = tk.PhotoImage(master=win, data=data)  # 原始P6字节可被Tk photo自动识别 base64串反而识别失败
                         except Exception as ex:
-                            _ppm_mark_failed((zp, spec), reason=f"Tk图片构造失败: {ex}")
+                            _ppm_mark_failed((zp, spec, dec_bg), reason=f"Tk图片构造失败: {ex}")
                             return None
                     photos[key] = ph
-                    while len(photos) > 32: photos.popitem(last=False)  # 每张图占面板box/浮窗box/full共3条 32≈10张来回不重建
+                    while len(photos) > 48: photos.popitem(last=False)  # 源码Text/阅读窗/面板/浮窗共用 48≈多规格来回不重建
                     return ph
+
+                # ===== 阅读模式图片/点击同步: 复用imgd解码链路 图片按name插入/延迟替换 =====
+                reader_state['placeholder'] = tk.PhotoImage(master=win, width=16, height=10)
+                try: reader_state['placeholder'].put("#C8C8C8", to=(0, 0, 15, 9))
+                except tk.TclError: pass
+
+                def _reader_editable(on):
+                    """Canvas 没有插入点/编辑态, 天然只读; 保留此入口仅为兼容旧调用点"""
+                    return
+
+                def _clear_reader_images(relayout=True):
+                    reader_img_names.clear(); reader_state['imgs'].clear()
+                    if cview is not None: cview.clear_images(relayout=relayout)
+
+                def _common_img_spec(width=None, height=None):
+                    """阅读窗图片规格: 只按阅读窗自身宽高算。
+                    (旧实现把源码Text和阅读窗宽度取min, 侧栏面板的窄规格也会被带进来,
+                    导致封面图首次打开大、切回来变小; 现在不再参考侧栏 img_box_spec)
+                    width/height: 阅读窗尚未映射(winfo返回1)时传入的预期尺寸"""
+                    try: rw = int(width or (reader_cv.winfo_width() if reader_cv is not None else 0) or 0)
+                    except Exception: rw = 0
+                    if rw <= 100:  # 未映射: 退回上次渲染宽度
+                        try: rw = int(reader_state.get('render_w') or 0)
+                        except Exception: rw = 0
+                    if rw <= 100: rw = 720
+                    try: rh = int(height or (reader_cv.winfo_height() if reader_cv is not None else 0) or 0)
+                    except Exception: rh = 0
+                    if rh <= 100:  # 未映射: 停靠/浮窗都与预览窗同高, 用它估(扣掉按钮栏)
+                        try: rh = int(win.winfo_height() or 0) - 40
+                        except Exception: rh = 0
+                    if rh <= 100: rh = 600
+                    try: ratio = float(self._reader_settings.get('img_ratio', 0.8) or 0.8)
+                    except Exception: ratio = 0.8
+                    ratio = 0.2 if ratio < 0.2 else (1.0 if ratio > 1.0 else ratio)  # 图片高度占比(可调)
+                    w = max(280, min(1600, rw - 40))          # 图宽=阅读窗整宽(留左右边距)
+                    h = max(240, min(2000, int(rh * ratio)))
+                    # 规格量化到 32px 网格(向上取整): 拉伸窗口只在跨档时才产生新规格,
+                    # 相邻尺寸复用同一份解码缓存, 避免逐像素拉伸反复整篇重渲染+重解码
+                    w = min(1600, -(-w // 32) * 32)
+                    h = min(2016, -(-h // 32) * 32)
+                    return f"p{w}x{h}"
+
+                def _img_spec_dims(spec):
+                    try:
+                        m = re.match(r"p(\d+)x(\d+)", spec or "")
+                        return (int(m.group(1)), int(m.group(2))) if m else None
+                    except Exception:
+                        return None
+
+                def _img_spec_changed(w, h):
+                    """阅读窗宽高变化后图片规格是否已明显不同(容差24px: 避免逐像素抖动就整篇重渲染)"""
+                    cur = _img_spec_dims(reader_state.get('img_spec'))
+                    if not cur: return False
+                    nxt = _img_spec_dims(_common_img_spec(w, h))
+                    if not nxt: return False
+                    return abs(cur[0] - nxt[0]) >= 24 or abs(cur[1] - nxt[1]) >= 24
+
+                def _inline_img_spec():
+                    """行内小图(gaiji字形/脚注图标)规格: 1.3em 见方。
+                    量化到32px网格, 与整宽规格共用同一套解码缓存/预热逻辑。"""
+                    try:
+                        f = cview.fonts.get('base')
+                        em = int(f.metrics('ascent')) + int(f.metrics('descent'))
+                    except Exception:
+                        em = 20
+                    side = max(16, min(128, int(em * 1.3)))
+                    side = min(128, -(-side // 32) * 32)  # 量化到32px网格(向上取整)
+                    return f"p{side}x{side}"
+
+                def _img_orig_dims(zps):
+                    """批量补全图片原始宽高+透明标记: 已解码过的直接查(解码回填), 其余只读zip文件头。
+                    不读CSS、不解码整图 -> 每张图首次判定的开销只有一次文件头读取, 之后全命中缓存。"""
+                    todo = [zp for zp in zps if zp not in self._img_alpha_shared]
+                    if not todo: return
+                    try:
+                        with zipfile.ZipFile(self.epub_path, 'r') as z:
+                            for zp in todo:
+                                head = None
+                                if zp in self.modified_files:  # 编辑过(或已删除)的图: 用内存里的字节
+                                    head = (self.modified_files.get(zp) or b'')[:65536]
+                                else:
+                                    try:
+                                        if z.getinfo(zp).file_size <= 32 * 1024 * 1024:
+                                            with z.open(zp) as f: head = f.read(65536)
+                                    except Exception:
+                                        self._img_alpha_shared[zp] = False; continue
+                                if not head:
+                                    self._img_alpha_shared[zp] = False; continue
+                                d = _img_head_dims(head)
+                                if d: self._img_dims_shared[zp] = d
+                                self._img_alpha_shared[zp] = _img_head_alpha(head)
+                    except Exception as ex:
+                        logger.debug(f"阅读窗读图片文件头失败: {ex}")
+
+                def _inline_img_specs(view):
+                    """行内图规格表 {显示偏移: 规格} + 可"墨迹化"的图集合:
+                    只有"同一行还有文字 且 原图<300x300"的图改用1.3em(这类多是gaiji字形,
+                    按整宽放大会撑满一行); 其余图片(插图/封面/独占一行的图)保持阅读窗整宽。
+                    可墨迹化 = 原图<300x300 + 图片含透明像素(深色主题下按主题色重绘字形, 否则深色字形看不见);
+                    独占一行的透明gaiji(<div><img/></div>)同样要墨迹化, 所以不再要求行内。"""
+                    if not view.images: return {}, set()
+                    # 顺带读完本章所有图片文件头(宽高+是否透明), 供行内判定和换主题时重新合成
+                    _img_orig_dims([_resolve_img_zip(src) for off, src in view.images])
+                    inline = getattr(view, 'img_inline', None) or ()
+                    specs, inks = {}, set()
+                    for off, src in view.images:
+                        zp = _resolve_img_zip(src)
+                        d = self._img_dims_shared.get(zp)
+                        if not d or d[0] >= 300 or d[1] >= 300: continue
+                        if off in inline: specs[off] = _inline_img_spec()
+                        if self._img_alpha_shared.get(zp): inks.add(off)
+                    return specs, inks
+
+                def _ensure_reader_current():
+                    if cview is None or state.get("loading"): return
+                    # 未编辑过就不做全文比对: 拖拽选区时每个Motion都会进来, 大文件txt.get是O(N)
+                    if reader_state.get('src_rev') == state.get('src_rev', 0): return
+                    content = txt.get("1.0", "end-1c")
+                    if reader_state.get('source') != content: _render_reader(reset_scroll=False)
+                    else: reader_state['src_rev'] = state.get('src_rev', 0)
+
+                def _sync_reader_from_source(src_off):
+                    """源码Text点击/跳转 → 阅读窗对应位置; 有完整选区时同步整段选区。"""
+                    if not reader_mode_var.get() or cview is None: return
+                    _ensure_reader_current()
+                    text = reader_state.get('text') or ''
+                    if not text: return
+                    src_sel = _src_sel_offsets()
+                    has_sel = bool(src_sel)
+                    span = src_sel or (src_off, src_off + 1)
+                    dspan = _span_src_to_disp(span)
+                    if not dspan:
+                        dspan = (_src_off_to_disp(src_off),) * 2
+                    ds, de = dspan
+                    if de <= ds: de = min(ds + 1, len(text))
+                    try:
+                        txt.tag_remove("sync_cursor", "1.0", "end")  # 源码此刻是驱动侧: 清掉它作为被动侧时的游标高亮
+                        if has_sel: cview.set_selection(ds, de)   # 整段选区
+                        else: cview.set_cursor(ds)                # 单点游标
+                        cview.see_offset(ds)
+                    except tk.TclError: pass
+
+                # 阅读区->源码 同步队列: 每个事件循环只落地一次, 用最新选区
+                # (旧实现每个<B1-Motion>都排一个after_idle并全文tag_remove, 快速拖动会堆积上百次全文扫描)
+                _rsync = {'pending': None, 'scheduled': False}
+
+                def _flush_reader_sync():
+                    _rsync['scheduled'] = False
+                    job = _rsync['pending']
+                    _rsync['pending'] = None
+                    if job is None: return
+                    _sync_source_from_reader(*job)
+
+                def _queue_reader_sync(disp, span):
+                    _rsync['pending'] = (disp, span)
+                    if _rsync['scheduled']: return
+                    _rsync['scheduled'] = True
+                    win.after_idle(_flush_reader_sync)
+
+                def _sync_source_from_reader(disp, span=None):
+                    """阅读窗点击 -> 源码Text对应位置; 有完整选区时同步整段选区。
+                    span: 事件时刻捕获的显示选区(idle回调执行时_sel可能已被后续操作清空)"""
+                    if disp is None and span is None: return
+                    try:
+                        _ensure_reader_current()   # 兜底: 源码改过就用新映射
+                    except Exception:
+                        pass
+                    rtext = reader_state.get('text') or ''
+                    if not rtext: return
+                    rsel = span if span else _reader_sel_disp()
+                    has_sel = bool(rsel)
+                    dspan = rsel or (disp, disp + 1)
+                    sspan = _span_disp_to_src(dspan)
+                    if not sspan:
+                        sm = reader_state.get('src_map') or []
+                        if not sm or disp is None: return
+                        off = sm[min(max(disp, 0), len(sm) - 1)]
+                        sspan = (off, off + 1)
+                    ss, se = sspan
+                    try:
+                        if cview is not None: cview.clear_cursor()  # 阅读窗是驱动侧
+                        content = reader_state.get('source') or ''
+                        slen = len(content)
+                        if se <= ss: se = min(ss + 1, slen)
+                        tag = "sel" if has_sel else "sync_cursor"
+                        # 索引用行首表换算: 不能用 "1.0+N chars"(让Tk逐字符数, 大文件会卡住不跳转)
+                        sidx = to_tk_idx(ss, content)
+                        eidx = to_tk_idx(se, content)
+                        txt.tag_remove("sel", "1.0", "end")
+                        txt.tag_remove("sync_cursor", "1.0", "end")
+                        txt.tag_add(tag, sidx, eidx)
+                        txt.mark_set("insert", sidx)   # 插入光标也移过去(看起来就是"跳过去了")
+                        txt.see(sidx)
+                    except tk.TclError: pass
+
+                def _reader_press(e):
+                    """阅读窗按下: 记拖拽锚点 + 定位源码(阅读区只读, 不弹图片浮窗)"""
+                    if cview is None: return
+                    try:
+                        reader_cv.focus_set()  # 键盘上下滚动要靠画布焦点
+                    except tk.TclError: pass
+                    try:
+                        # 源码被改过: 先把阅读窗同步到最新(否则用的还是旧映射 -> 点哪都错位)
+                        _ensure_reader_current()
+                    except Exception:
+                        pass
+                    try:
+                        disp, cell = cview.on_press(e.x, e.y)
+                        _queue_reader_sync(disp, cview.selection())
+                    except Exception:
+                        pass
+
+                def _reader_release(e):
+                    """阅读窗松开: 结束拖拽, 选区回源码"""
+                    if cview is None: return
+                    try:
+                        disp, _cell = cview.on_release(e.x, e.y)
+                        _queue_reader_sync(disp, cview.selection())
+                    except Exception:
+                        pass
+
+                def _reader_motion_sync(e):
+                    """阅读窗拖拽选区: 只反同步选区, 不做图片点击(否则拖过图片会连续弹浮窗)"""
+                    if cview is None: return
+                    try:
+                        disp, _cell = cview.on_drag(e.x, e.y)
+                        if disp is None: return
+                        _queue_reader_sync(disp, cview.selection())
+                    except Exception: pass
+
+                def _reader_goto_img(src, occurrence=0):
+                    """阅读模式下跟随侧栏/浮窗翻图: 跳到同zip路径的第N个img引用并短暂高亮"""
+                    if not reader_mode_var.get() or cview is None or not reader_state.get('text'): return
+                    target_zp = _resolve_img_zip(src)
+                    imgs = [r for r in reader_state['imgs'] if r['zp'] == target_zp]
+                    if not imgs: return
+                    rec = imgs[min(occurrence, len(imgs) - 1)]
+                    cview.scroll_to_offset(rec['off'])
+                    cview.highlight_image(rec['off'])
+                    cv_now = cview
+
+                    def _clear_img_hl(cv_=cv_now):
+                        try:
+                            if cv_ is not None and cv_.canvas.winfo_exists():
+                                cv_.highlight_image(None)
+                        except Exception:
+                            pass
+                    win.after(1500, _clear_img_hl)
+
+                def _render_reader_progressive(view, boxes, style_ranges, images, width,
+                                               lay_key=None):
+                    # 分块排版: 排一段显示一段, 每段之间让出事件循环
+                    # (跟代码区的分块填充一个手感: 窗口立刻可见, 内容一点点补上)
+                    if cview is None: return
+                    cview.set_content(view.text, boxes, style_ranges, images=images,
+                                      do_relayout=False)
+
+                    def _fin(lay):
+                        if cview is not None and lay_key is not None and lay is not None:
+                            reader_state['layout_cache'] = (lay_key, lay,
+                                                            dict(cview._image_at))
+                    cview.relayout_progressive(on_layout_ready=_fin, width=width)
+
+                def _render_reader(reset_scroll=True, width_hint=None, height_hint=None):
+                    """重建阅读窗内容: 排版(纯计算) -> 画布只画视口内的行
+                    整段没有中间帧, 正文/注音/图片同一趟绘制 -> 同帧同位置, 不会闪"""
+                    if not reader_mode_var.get() or cview is None: return
+                    # 阅读窗可能已在回调间隙被销毁(切文件/关窗的定时器仍在跑): 画布已销毁就直接放弃,
+                    # 否则 winfo_width 抛 TclError 打断 Tk 回调链
+                    try:
+                        if reader_cv is None or not reader_cv.winfo_exists(): return
+                    except tk.TclError:
+                        return
+                    _pf = _reader_prof
+                    _t0 = time.perf_counter() if _pf else 0
+                    rev = state.get('src_rev', 0)
+                    # 版本号+文件名+正文末尾索引: 切文件/编辑/载入进度变化都会失效
+                    # (阅读窗常在正文插入前先渲染一次, 不带末尾索引会把空排版缓存成命中项)
+                    try: _tend = txt.index('end-1c')
+                    except tk.TclError: _tend = '1.0'
+                    vkey = (rev, state.get('current_file'), _tend)
+                    cached = reader_state.get('view_cache')
+                    if cached is not None and cached[0] == vkey:
+                        # 源码没变(改宽度/换主题/重排): 直接复用上次的解析结果
+                        content, view = cached[1], cached[2]
+                    else:
+                        content = txt.get("1.0", "end-1c")
+                        view = build_reader_view(content)
+                        reader_state['view_cache'] = (vkey, content, view)
+                    reader_state['source'] = content
+                    reader_state['src_rev'] = rev
+                    reader_state['text'], reader_state['src_map'] = view.text, view.src_map
+                    reader_state['headings'] = view.headings
+                    imgg = _apply_reader_style()
+                    # 深色主题下透明底小图(gaiji字形)按墨迹重绘: 深色字形在深色底上会消失
+                    ink = None
+                    if reader_theme_var.get() == 'dark':
+                        ink = (_reader_theme_colors()[1].lstrip('#'), imgg)
+                    # 图片规格只按阅读窗自身宽高算(不再沿用左侧边栏的窄规格, 否则阅读窗图被缩得很小)
+                    spec = _common_img_spec(width_hint, height_hint)
+                    reader_state['img_spec'] = spec  # 记下本次规格: 窗口拉伸后据此判断是否需要换图重排
+                    try: _warm_reader_ahead(spec)  # 预解码接下来要翻到的图(阅读窗规格): 翻章零等待
+                    except Exception: pass
+                    img_specs, ink_offs = _inline_img_specs(view)  # 行内小图(gaiji字形)逐图规格
+                    # 未挂载(宽度还是1)时按预期宽度记下渲染宽度: 挂载后不会因宽度变化再重排一次(那样会闪)
+                    # 注意: winfo_width() 在未映射时返回 1, 按 1px 排版会排成"每行一个字"(大章节白排几万行),
+                    # 所以三级兜底: 外部预期宽度 -> 画布实测 -> 上次有效渲染宽度/停靠期望宽度 -> 600
+                    _rw = int(width_hint or 0)
+                    if _rw <= 100:
+                        try: _rw = int(reader_cv.winfo_width() or 0)
+                        except tk.TclError: _rw = 0
+                    if _rw <= 100:
+                        _rw = int(reader_state.get('render_w') or 0)
+                    if _rw <= 100:
+                        _rw = int(reader_dock_state.get('desired_w') or 0) - 12
+                    if _rw <= 100:
+                        _rw = 600
+                    reader_state['render_w'] = _rw
+                    cview.width = _rw   # 画布尚未映射时用预期宽度排版
+
+                    # 注音/图片 -> 排版引擎的原子盒
+                    # (注音占0字符并锚定偏移, 图片占1字符, 与 reader_view 的输出语义一致)
+                    boxes = []
+                    for u in view.rubies:
+                        boxes.append(InlineBox(kind='ruby', offset=u.start, span=1,
+                                               base_text=u.base, rt_text=u.rt))
+                    for off, src in view.images:
+                        boxes.append(InlineBox(kind='image', offset=off, span=1,
+                                               payload={'src': src}))
+                    # <hr> -> 分隔线盒(宽度按排版宽度铺满, 高度留出线距)
+                    for off in getattr(view, 'rules', ()) or ():
+                        boxes.append(InlineBox(kind='hr', offset=off, span=1, height=10.0))
+                    # 标题区间 -> 样式区间(原来用 tag_add("reader_h") 设粗体)
+                    style_ranges = [(hs, he, 'bold') for (hs, he, _lv) in view.headings]
+                    # 源码偏移换算要用注音的源码范围
+                    reader_state['rubies'] = [{'start': u.start, 'src': u.src,
+                                               'src_end': u.src_end} for u in view.rubies]
+
+                    # 图片先放占位图(占位尺寸参与断行), 真图解码完再替换(尺寸变了自动重排一次)
+                    placeholder = reader_state.get('placeholder')
+                    init_imgs = {}
+                    for off, src in view.images:
+                        ispec = img_specs.get(off, spec)
+                        # 命中ppm缓存直接拿真图: 缓存命中时_request_ppm会直接return
+                        # (_done永不回调) 阅读窗就永远停在占位图(侧栏预热过/重开预览窗即如此)
+                        ph = None
+                        try:
+                            ph = _img_photo(_resolve_img_zip(src), ispec, imgg,
+                                            ink if off in ink_offs else None)
+                        except Exception as ex:
+                            logger.debug(f"阅读窗取缓存图失败: {src} - {ex}")
+                        if ph is not None:
+                            init_imgs[off] = {'photo': ph, 'w': ph.width(),
+                                              'h': ph.height(), 'src': src}
+                        elif placeholder is not None:
+                            init_imgs[off] = {'photo': placeholder,
+                                              'w': placeholder.width(),
+                                              'h': placeholder.height(), 'src': src}
+                    # 大章节分块排版(边排边显示): 先出一屏, 其余在事件循环里补 -> 窗口先出来, 界面不卡
+                    # 版面键: 源码版本/宽度/行距/字体/字号 都没变就复用上次排版(来回切阅读模式不再重排)
+                    lay_key = (vkey, _rw, round(float(cview.line_spacing), 3),
+                               reader_font_var.get(), int(reader_size_var.get()),
+                               reader_theme_var.get())  # 主题影响图片合成色: 换主题后不能复用旧图缓存
+                    lay_cache = reader_state.get('layout_cache')
+                    reader_state['layout_key'] = lay_key
+                    if lay_cache is not None and lay_cache[0] == lay_key and lay_cache[1] is not None:
+                        # 缓存里连同已解码的真图一起带回来: 不会先用占位图闪一下再重排
+                        # (缓存里若只有占位图, 用上面刚取到的新记录: 命中ppm缓存的真图优先)
+                        if len(lay_cache) > 2 and lay_cache[2]:
+                            merged = dict(init_imgs)
+                            for _off, _rec in lay_cache[2].items():
+                                if placeholder is not None and _rec.get('photo') is placeholder: continue
+                                merged[_off] = _rec
+                            init_imgs = merged
+                        cview.set_content(view.text, boxes, style_ranges, images=init_imgs,
+                                          do_relayout=False)
+                        cview.apply_layout(lay_cache[1])
+                        if _pf: print('[prof] render_reader layout-cache hit')
+                    elif len(view.text) > 20000:
+                        _render_reader_progressive(view, boxes, style_ranges, init_imgs, _rw,
+                                                   lay_key=lay_key)
+                    else:
+                        cview.set_content(view.text, boxes, style_ranges, images=init_imgs)
+                        reader_state['layout_cache'] = (lay_key, cview.layout,
+                                                        dict(cview._image_at))
+
+                    # 图片记录 + 异步解码(开窗即解: 按需解码容易出不了图)
+                    reader_img_names.clear()
+                    reader_state['imgs'] = []
+                    reader_state['img_bg'] = imgg
+                    for i, (off, src) in enumerate(view.images):
+                        zp = _resolve_img_zip(src)
+                        name = f"reader_img_{i}"
+                        ispec = img_specs.get(off, spec)
+                        reader_img_names.append(name)
+                        reader_state['imgs'].append({'name': name, 'src': src,
+                                                     'zp': zp, 'off': off,
+                                                     'spec': ispec, 'req': True,
+                                                     'ink': off in ink_offs})
+                        use_ink = ink if off in ink_offs else None  # 浅色主题不做墨迹化(ink=None)
+                        def _done(off=off, zp=zp, ispec=ispec, src=src, ink=use_ink):
+                            if cview is None: return True
+                            ph = _img_photo(zp, ispec, imgg, ink)
+                            if ph is None: return False  # 解码未就绪(规格/底色刚变): 让轮询补绘一次
+                            def _after_layout(lay):
+                                # 真图尺寸与占位图不同会触发重排(大章节分块跑完才回调): 版面最终就绪后刷新缓存,
+                                # 来回切阅读模式不再按占位尺寸重排, 也不会缓存到半截版面
+                                if cview is not None and lay is not None:
+                                    reader_state['layout_cache'] = (reader_state.get('layout_key'),
+                                                                    lay, dict(cview._image_at))
+                            return cview.set_images({off: {'photo': ph, 'w': ph.width(),
+                                                           'h': ph.height(), 'src': src}},
+                                                    on_layout_ready=_after_layout)
+                        # 请求的解码规格/底色必须与_img_photo查的键一致, 否则回调永远命中不了缓存(图片停在占位图)
+                        _request_ppm(zp, "0" if use_ink else _ppm_spec(ispec), _done,
+                                     'FFFFFF' if use_ink else imgg)
+
+                    if reset_scroll:
+                        try: reader_cv.yview_moveto(0)
+                        except tk.TclError: pass
+                        view_scroll['reader_disp'] = None
+                    if _pf: print(f'[prof] render_reader total {(time.perf_counter()-_t0)*1000:.0f}ms imgs={len(view.images)} rubies={len(view.rubies)}')
+
+                def _refresh_reader_images():
+                    """换主题后重取透明底图片: 透明像素的合成底色变了(gaiji还要重新墨迹化),
+                    非透明图不受影响不重解。缓存命中时回调立即执行, 不重排不闪。"""
+                    if cview is None or not reader_state.get('text'): return
+                    imgg = _apply_reader_style()
+                    ink = (_reader_theme_colors()[1].lstrip('#'), imgg) \
+                        if reader_theme_var.get() == 'dark' else None
+                    for rec in reader_state.get('imgs') or ():
+                        zp = rec.get('zp')
+                        if not self._img_alpha_shared.get(zp): continue
+                        off, ispec, src = rec['off'], rec['spec'], rec['src']
+                        use_ink = ink if rec.get('ink') else None
+                        dec_bg = 'FFFFFF' if use_ink else imgg
+                        def _done(off=off, zp=zp, ispec=ispec, src=src,
+                                  use_ink=use_ink, dec_bg=dec_bg):
+                            if cview is None: return True
+                            ph = _img_photo(zp, ispec, dec_bg, use_ink)
+                            if ph is None: return False  # 解码未就绪: 让轮询补绘一次
+                            return cview.set_images({off: {'photo': ph, 'w': ph.width(),
+                                                           'h': ph.height(), 'src': src}})
+                        # 墨迹化按原尺寸解码(与_img_photo一致), 其余按显示规格
+                        _request_ppm(zp, "0" if use_ink else _ppm_spec(ispec), _done, dec_bg)
 
                 def _warm_order_from_tree():
                     """文件树全序(预热队列) 旋转至当前文件起始: 最近的图最先预热"""
@@ -2545,6 +5348,29 @@ class ClassList:
                         list(imgv["warm_pool"].map(_dec, order))
                     except RuntimeError:
                         pass  # 关窗时池已shutdown: 预热直接结束, 不再submit
+
+                def _warm_reader_ahead(spec, ahead=8):
+                    """阅读窗复用面板的预热链路: 按阅读窗自身规格预解码"当前位置之后的若干张图",
+                    翻到下一章时直接命中缓存; 不整本预热(那是面板的用法, 阅读窗只关心接下来要翻到的图)"""
+                    if not self._running: return
+                    try:
+                        ppm_spec = spec[1:] if spec.startswith("p") else spec
+                        if int(ppm_spec.split("x")[0]) < 120: return  # 宿主未布局完成的失真规格不预热
+                    except Exception: return
+                    cur = state.get("current_file")
+                    key = (ppm_spec, cur)
+                    if imgv.get("warm_ahead_key") == key: return  # 同规格同位置已发起过 不重复起线程
+                    imgv["warm_ahead_key"] = key
+                    order = _warm_order_from_tree()
+                    if cur in order:  # 旋转到当前位置之后: 最近要翻到的图最先预热
+                        i = order.index(cur)
+                        order = order[i + 1:] + order[:i + 1]
+                    imgs = [p for p in order if p.lower().endswith(exts)]
+                    if not imgs: return
+                    def _run():
+                        if not self._running: return
+                        _warm_specs_parallel(imgs[:ahead], ppm_spec)
+                    threading.Thread(target=_run, daemon=True).start()
 
                 def _warm_box_spec(spec):
                     """首次用到某盒式规格(面板/浮窗适配尺寸)后 后台并行预解码全部图片 该规格后续切图零等待
@@ -2826,6 +5652,7 @@ class ClassList:
                         ph = _img_photo(info_c[1], "full")
                     else:  # 面板恒适配窗格 浮窗适配模式按浮窗尺寸盒式适配(等比到边框 不放大)
                         spec = f"p{cw}x{ch}"  # 盒=画布全域: 受限边正好贴画布边缘(不再预留内边距)
+                        state['img_box_spec'] = spec   # 侧栏自身预览规格(阅读窗不再复用, 各按自己的宽高算)
                         ph = _img_photo(info_c[1], spec)
                         if ph is not None: _warm_box_spec(spec)  # 后台预解码全部图片该规格 后续切图零等待
                     if ph is None:
@@ -2858,15 +5685,19 @@ class ClassList:
                 def _img_repaint():
                     """面板画state.img_info; 每个浮窗画各自finfo(互不影响): 适配模式按盒式等比缩放到边框(不放大)居中
                     100%模式图片在画布内居中 超出时经scrollregion约束向四周拖动平移(拖不出图片边界)
-                    链接态浮窗的finfo由导航/面板切图同步(_popup_image_popup/_img_nav_detached) 浮窗跟随面板"""
+                    链接态浮窗的finfo由导航/面板切图同步(_popup_image_popup/_img_nav_detached) 浮窗跟随面板
+                    返回 False 表示有宿主尚未布局(尺寸守卫跳过): 调用方补绘一次"""
                     info = state.get("img_info")
+                    not_ready = False
                     pcanvas = imgv.get("pcanvas")
                     if pcanvas is not None and pcanvas.winfo_exists():
-                        _paint_canvas(pcanvas, info, False)
+                        if _paint_canvas(pcanvas, info, False) is None and pcanvas.winfo_width() < 20:
+                            not_ready = True
                     for ctx in _floats():
                         cv = ctx.get("cv")
                         if cv is None or not cv.winfo_exists(): continue
                         ph = _paint_canvas(cv, ctx.get("finfo"), True, ctx)
+                        if ph is None and cv.winfo_width() < 60: not_ready = True
                         tinfo = ctx.get("finfo")
                         if tinfo:
                             tag = '适配窗口' if ctx.get("mode", "fitwin") == "fitwin" else '100%'
@@ -2913,6 +5744,7 @@ class ClassList:
                             else:
                                 l.config(text=_panel_seq())
                         except Exception: pass
+                    return not not_ready
 
                 def _hover_btn(w):
                     """平按钮划过变色(与删除引用同款): 进入蓝底白字 离开恢复进入前底色(全局按钮蓝/灰两态均可)
@@ -3290,8 +6122,8 @@ class ClassList:
                             if getattr(fw, "_ds", None):
                                 fw.after_cancel(fw._ds); fw._ds = None  # 取消挂起的防抖记录 防关闭后被旧值覆盖
                         except Exception: pass
-                        try: fw.destroy()
-                        except tk.TclError: pass
+                        _cancel_pending_afters(fw)  # 同阅读窗: 悬空定时器的命令名会被后续注册复用而误炸
+                        _safe_destroy(fw)
                         if ctx in imgv["floats"]: imgv["floats"].remove(ctx)
                         state["img_pinned"] = ctx.get("pinned", False)  # 置顶记忆沿用最后关闭的窗
                         _img_repaint()
@@ -3558,6 +6390,15 @@ class ClassList:
                     txt.see(to_tk_idx(t[0], content))
                     _select_tag(t[0] + 1)
                     _mark_imgsel()
+                    if reader_mode_var.get():
+                        try:
+                            src_ents = _img_entries(content)
+                            pos = next(i for i, e in enumerate(src_ents) if e[0] == t[0])
+                            zp = _resolve_img_zip(t[2])
+                            occ = sum(1 for e in src_ents[:pos] if _resolve_img_zip(e[2]) == zp)
+                            _reader_goto_img(t[2], occ)
+                        except Exception:
+                            pass
                     if info := _current_img_info():
                         state["img_active"] = True
                         _popup_image_popup(info, auto=True)
@@ -3685,6 +6526,7 @@ class ClassList:
                         txt.tag_add("tocline", f"{line}.0", f"{line}.end")
                         txt.tag_lower("tocline")  # 让选中/匹配高亮优先于底色
                         txt.see(idx)
+                        _sync_reader_from_source(m.start())  # 目录锚点跳转同步阅读窗
                     load_content_to_text(fp, after_load=_locate)
 
                 def _toc_sync_select():
@@ -3954,7 +6796,7 @@ class ClassList:
                         except Exception: pass
                         _reg_toc_float(tfw)  # 登记+置前(后弹出在上)
                         def _on_float_close():
-                            toc["float"] = None; _unreg_toc_float(tfw); tfw.destroy()
+                            toc["float"] = None; _unreg_toc_float(tfw); _safe_destroy(tfw)
                             toc["mode"] = "docked"; toc["float_hidden"] = False   # 关浮窗自动停靠回侧边栏
                             _build_dock(left); _dock_left()
                             _update_colorblock()
@@ -4610,13 +7452,22 @@ class ClassList:
                     try: self._toc_float_wins[:] = [x for x in self._toc_float_wins if x.winfo_exists()]  # 清理随预览窗销毁的浮窗
                     except Exception: self._toc_float_wins[:] = []
                     _commit_current()
+                    # 预览窗正在关闭: 不让_destroy_reader_host里的_resume_main_dock把弹出态主窗
+                    # 回贴到这个即将销毁的预览窗(回贴后Destroy回调会把主窗一并关掉)。
+                    # 弹出态主窗应保持独立窗口; 停靠态仍由_close_with_preview一并关闭
+                    try:
+                        _dock['reader_suspend_count'] = 0
+                        reader_dock_state.pop('main_was_docked', None)
+                    except Exception: pass
+                    try: _destroy_reader_host()
+                    except Exception: pass
                     # 清多窗上下文: 否则复用会指向已销毁窗口/词条刷新回调泄漏
                     self._preview_ctxs[:] = [c for c in self._preview_ctxs if c["win"] is not win]
                     self._preview_on_terms_changed[:] = [cb for cb in self._preview_on_terms_changed if cb is not on_terms_changed]
                     if getattr(self, "preview_window", None) is win:
                         self.preview_window = self._preview_ctxs[-1]["win"] if self._preview_ctxs else None
                     _cleanup_tk_images()  # 主线程先放掉PhotoImage引用
-                    win.destroy()
+                    _safe_destroy(win)  # 注销Tcl命令登记后再销毁, 防重复deletecommand中断销毁
                 win.protocol("WM_DELETE_WINDOW", _on_win_close)
 
                 # --- 异步多线程颜色高亮：调用 workers_cfg 设置线程数并分块并行处理长文 ---
@@ -4783,6 +7634,7 @@ class ClassList:
                 # after_load: 分批补插全部完成后回调(跨文件翻图需等全文就绪才能选中目标img)
                 def load_content_to_text(fpath, after_load=None, skip_chapter_preview=False):
                     if state.get("current_file") == fpath and txt.index("end-1c") != "1.0":
+                        if reader_mode_var.get(): _render_reader(reset_scroll=False)  # 同文件重开也补渲染阅读视图
                         if after_load: after_load()  # 同文件已完整加载: 直接执行定位回调
                         return # 防止左右切换或搜索时重复渲染相同的已读文件
                     _commit_current()  # 切换前把上一文件的编辑提交到 modified_files
@@ -4814,6 +7666,9 @@ class ClassList:
                         state.pop("ra_pair", None)  # 撤销栈已清 全部替换跨文件快照随之作废
                         state["color_painted"] = None  # delete+insert已清空全部tag(含染色) 重置染色去重标记 否则重进已染文件被去重拦截致切换不染色
                         state["loading"] = False
+                        view_scroll.update({'source_off': None, 'reader_disp': None})  # 换文件: 位置记忆作废(回到新文件开头)
+                        view_sel.update({'source': None, 'reader': None})  # 换文件后旧选中作废
+                        if reader_mode_var.get(): _render_reader()  # 源码全文就绪后同步刷新阅读视图
                         _sync_dirty_mark()  # 全文补插完毕后再比对: 未编辑则清除首屏阶段误标的●
                         # 触发异步多线程颜色高亮
                         async_render_colors(content, fpath)
@@ -5025,6 +7880,7 @@ class ClassList:
                         txt.tag_add("cur", (s_idx := to_tk_idx(gs, content)), to_tk_idx(ge, content))
                         _sync_curimg_overlap()  # 当前匹配落在图片src上时叠混色, 防止imgsel浅黄吞掉橙标
                         txt.see(s_idx)
+                        _sync_reader_from_source(gs)  # 搜索当前匹配同步阅读窗
                         # 图片预览跟随: 命中落在img/img src内就显示那张图; 章内模式无命中图时按章内规则跟随
                         # 这里只改面板状态不调_show_img_nojump, 避免它排的_auto_select_visible_html_first把视口拽回图片
                         try:
@@ -5261,11 +8117,13 @@ class ClassList:
                        "cleanup": _cleanup_tk_images,  # 主窗关闭时逐个预览窗显式释放Tk图片
                        "reading_imgs": _reading_imgs, "img_nav": _img_nav, "img_state": state}  # 独立图片窗链接时联动用
                 self._preview_ctxs.append(ctx)
+                self._reader_cleanup = _destroy_reader_host  # class窗关闭时解绑阅读窗回调/定时器
                 self._preview_on_terms_changed.append(on_terms_changed)
                 self.preview_window = win
 
                 # 渲染顺序: 目录/图片骨架先布局 → 正文立即加载(不等paint/空闲 旧版速度) → win.update一次绘出骨架+正文 → 图片继续后台解码
                 # (正文与骨架同帧绘出互不等待; 图片解码本就是后台子进程 骨架晚画几十ms不影响 由完成队列补绘)
+                if reader_mode_var.get(): _toggle_reader_mode()  # 记忆为阅读模式时先切布局 再由_load的_fill_done渲染正文
                 try:
                     _restore_toc()
                     win.update_idletasks()
@@ -5277,6 +8135,7 @@ class ClassList:
             except Exception as ex: 
                 logger.exception(f"预览文件时发生错误: {ex}")
                 messagebox.showerror("错误", str(ex), parent=cw)
+        self._preview_opener = preview_file  # 供自动冒烟直接触发真实预览逻辑
         ftree.bind("<Double-1>", preview_file)
 
         # 文本级删除OPF引用(保留原换行 避免bs4重序列化时相邻空白被合并/吞掉)
@@ -5472,6 +8331,7 @@ class ClassList:
 
         # 记忆为停靠态时: 等文件树建出条目(含spine首个html)后再贴靠, 避免开不了预览而误清状态
         def _apply_dock_on_open(n=0):
+            if _closing['on'] or not cw.winfo_exists(): return
             if not _dock["on"] or _dock["win"] is not None: return
             first = _first_spine_file()
             if first and first not in self.n_map and n < 60:
