@@ -443,9 +443,10 @@ class EpubProcessor:
         self.text_search_terms, self.style_filter_terms = [], []
         self.text_search_history, self.style_filter_history = [], []
         self.replace_history = []  # 替换框独立历史(关class窗口局部落盘[ClassListState].replace_history)
-        self._search_state = {'replace_mode': False, 'global_match': False, 'toc_mode': 'collapsed', 'chapter_only': False}  # class_list预览状态记忆
+        self._search_state = {'replace_mode': False, 'global_match': False, 'toc_mode': 'collapsed',
+                              'chapter_only': False, 'toc_anchor': False}  # class_list预览状态记忆
         self._reader_settings = {'reader_mode': False, 'theme': 'light', 'size': 12, 'font': '宋体',
-                                 'layout': 'float', 'img_ratio': 0.8}  # 阅读模式共享设置(主题/字体/字号/形态/置顶/图片高度占比; pinned缺失=用户未切换过)
+                                 'layout': 'float', 'img_ratio': 0.8}  # 阅读模式共享设置(主题/字体/字号/形态/置顶/图片高度占比; pinned缺失=未切换过)
         self.log_level_var = self._settings_vars_dict.setdefault('log_level', tk.StringVar(value="info"))
         self.load_app_settings()
         recorder = self.win_size.setup(root, "main", "350x620+600+160")
@@ -1317,9 +1318,10 @@ class EpubProcessor:
                                     'replace_mode': '1' if _ps.get('replace_mode') else '0',
                                     'global_match': '1' if _ps.get('global_match') else '0',
                                     'toc_mode': _ps.get('toc_mode') or 'collapsed',
-                                    'image_scope': 'chapter' if _ps.get('chapter_only') else 'global'}
+                                    'image_scope': 'chapter' if _ps.get('chapter_only') else 'global',
+                                    'toc_anchor': '1' if _ps.get('toc_anchor') else '0'}
         _rs = getattr(self, '_reader_settings', {})
-        _pv = _rs.get('pinned')  # 缺失(用户从未切换)= '' 空值, 载入时据此恢复"未设置"状态(弹窗态默认置顶)
+        _pv = _rs.get('pinned')  # 缺失(从未切换)= '' 空值, 载入时据此恢复"未设置"状态(弹窗态默认置顶)
         config['ReaderSettings'] = {'reader_mode': '1' if _rs.get('reader_mode') else '0',
                                     'theme': _rs.get('theme') or 'light',
                                     'size': str(int(_rs.get('size') or 12)),
@@ -1361,7 +1363,8 @@ class EpubProcessor:
                 self._search_state = {'replace_mode': sec.getboolean('replace_mode', False),
                                       'global_match': sec.getboolean('global_match', False),
                                       'toc_mode': sec.get('toc_mode', 'collapsed'),
-                                      'chapter_only': sec.get('image_scope', 'global') == 'chapter'}
+                                      'chapter_only': sec.get('image_scope', 'global') == 'chapter',
+                                      'toc_anchor': sec.getboolean('toc_anchor', False)}
             if 'ReaderSettings' in config:
                 sec = config['ReaderSettings']
                 try: rsize = sec.getint('size', 12)
@@ -1374,7 +1377,7 @@ class EpubProcessor:
                                          'font': sec.get('font', '宋体') or '宋体',
                                          'layout': sec.get('layout', 'float') if sec.get('layout', 'float') in ('float', 'docked') else 'float',
                                          'img_ratio': max(0.2, min(1.0, rratio))}
-                _pv = (sec.get('pinned') or '').strip()  # 空/缺失 = 用户从未手动切换过置顶(保持"未设置", 弹窗态默认置顶)
+                _pv = (sec.get('pinned') or '').strip()  # 空/缺失 = 从未手动切换过置顶(保持"未设置", 弹窗态默认置顶)
                 if _pv: self._reader_settings['pinned'] = sec.getboolean('pinned', False)
             if hasattr(self, 'regex_manager'): self.regex_manager.set_log_level(self.log_level_var.get())
             logger.info(f"加载配置:[{self.log_level_var.get()}] {self.config_file}")

@@ -345,7 +345,60 @@ def _safe_destroy(widget):
         except Exception: pass
 
 
-_IMG_CONV_EXE = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent))) / "image_converter.exe"
+_IMG_CONV_EXE = (Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False)
+                 else Path(__file__).resolve().parent) / "image_converter.exe"
+
+# 局部记忆日志: 键 -> (中文名, 缺省值, 取值格式化器)。只记录表内字段, 忽略窗口几何等无关项。
+# 格式化器 'list' 按词条增删描述, 其余可调用对象把原始配置值转成可读文本。
+_LOC_MEM_FIELDS = {
+    'class_list_docked': ('主窗形态', '0', lambda v: '停靠' if v == '1' else '弹出'),
+    'search_cfg_editor': ('词条弹窗尺寸', '', None),
+    'text_terms': ('正文词条', '', 'list'),
+    'style_terms': ('样式词条', '', 'list'),
+    'style_history': ('样式历史', '', 'list'),
+    'tag_terms': ('备选标签', '', 'list'),
+    'search_history': ('搜索历史', '', 'list'),
+    'replace_history': ('替换历史', '', 'list'),
+    'replace_mode': ('替换模式', '0', lambda v: '开' if v == '1' else '关'),
+    'global_match': ('全局匹配', '0', lambda v: '开' if v == '1' else '关'),
+    'toc_mode': ('目录形态', 'collapsed', None),
+    'image_scope': ('图片范围', 'global', lambda v: '章内' if v == 'chapter' else '全书'),
+    'toc_anchor': ('锚点跳转', '0', lambda v: '开' if v == '1' else '关'),
+    'reader_mode': ('阅读模式', '0', lambda v: '开' if v == '1' else '关'),
+    'theme': ('阅读主题', 'light', None),
+    'size': ('字号', '12', None),
+    'font': ('字体', '宋体', None),
+    'layout': ('阅读窗形态', 'float', None),
+    'img_ratio': ('图高比', '0.8', None),
+    'pinned': ('置顶', '', lambda v: '未设置' if v == '' else ('开' if v == '1' else '关')),
+}
+
+
+def _local_mem_changes(old, new, read_terms):
+    """返回局部记忆相对磁盘旧值的变更描述列表(只列表内实际变化的字段)。"""
+    def _list_desc(ov, nv):
+        """列表字段增量描述: 新增/移除词条; 集合不变仅顺序变则报置顶词。"""
+        o, n = read_terms(ov or ''), read_terms(nv or '')
+        added, removed = [t for t in n if t not in o], [t for t in o if t not in n]
+        if not added and not removed:
+            tail = n[-1] if n and (not o or o[-1] != n[-1]) else ''
+            return f"置顶「{tail[:16]}」({len(n)}条)" if tail else f"顺序更新({len(n)}条)"
+        def _brief(items):
+            s = '、'.join(t[:16] for t in items[:2])
+            return s + (f'等{len(items)}条' if len(items) > 2 else '')
+        return ' '.join(([f"新增 {_brief(added)}"] if added else [])
+                        + ([f"移除 {_brief(removed)}"] if removed else []))
+    out = []
+    for key, (label, default, fmt) in _LOC_MEM_FIELDS.items():
+        ov, nv = old.get(key, default), new.get(key)
+        if ov == nv: continue
+        if fmt == 'list':
+            desc = _list_desc(ov, nv)
+        else:
+            show = fmt or (lambda v: str(v) if v is not None else '无')
+            desc = f"{show(ov)}→{show(nv)}"
+        out.append(f"{label}: {desc}")
+    return out
 
 
 def _img_head_dims(head):
@@ -532,6 +585,7 @@ _HEADING_FONT_NAMES = frozenset('h%d' % _i for _i in range(1, 7))
 
 # 西文用独立字体族: 中文字体的拉丁字形多按等宽设计, 且 hinting 面向汉字栅格。
 # 衬线中文体配衬线西文, 其余配无衬线西文。
+_TOC_HL_BG = '#FFD8CB'  # 目录跳转锚点行底色(与h1-h6标题黄底区分)
 _LATIN_SERIF = ('Cambria', 'Georgia', 'Times New Roman')
 _LATIN_SANS = ('Segoe UI', 'Arial')
 _SERIF_CJK = ('宋', '楷', '仿', '明朝', 'Mincho', 'Song', 'Serif')
@@ -2419,7 +2473,8 @@ class ClassList:
         # 搜索状态记忆: 替换模式开关 + 全局匹配勾选 (与主程序共享同一dict 勾选变化即时回传 供同会话重开与关窗落盘)
         self._persist_search_state = (
             search_state if search_state is not None else
-            {'replace_mode': False, 'global_match': False, 'toc_mode': 'collapsed', 'chapter_only': False})
+            {'replace_mode': False, 'global_match': False, 'toc_mode': 'collapsed',
+             'chapter_only': False, 'toc_anchor': False})
         # 阅读模式设置由主程序持有共享dict 改主题/字号即时回传 关主窗随AppSettings一并落盘
         self._reader_settings = reader_settings if reader_settings is not None else {'reader_mode': False, 'theme': 'light', 'size': 12, 'font': '宋体',
                                                                                      'layout': 'float', 'spacing': 1.0, 'img_ratio': 0.8}
@@ -2469,6 +2524,9 @@ class ClassList:
         self._img_dims_shared = self._img_cache.dims
         self._img_alpha_shared = self._img_cache.alpha  # 图片是否含透明像素(只读文件头判定)
         self._img_mode_mem = "fitwin"  # 图片浮窗 适配窗口/100% 显示模式记忆(仅内存 不写配置 重启回默认)
+        # 目录锚点跳转开关(局部记忆, 随[ClassListState].toc_anchor落盘, 默认关)
+        self._toc_anchor_mem = bool(self._persist_search_state.get('toc_anchor', False))
+        self._toc_anchor_btns = []  # 各目录面板的「锚点」按钮(停靠/弹出共存时状态同步)
         self._meta_cache = {}  # OPF/spine/封面/阅读序等只读元数据缓存 由_epub_cache_sig自动失效
         self._dragging = False # 拖入拖出 互斥锁
         self.sesame_root = Path(tempfile.gettempdir(), "sesame_cache"); self.sesame_root.mkdir(parents=True, exist_ok=True)
@@ -2761,6 +2819,7 @@ class ClassList:
             pre, sep, rules = raw.partition('[RegexRules]')  # 正则段由regex_manager管理 原样切出
             cfg = configparser.ConfigParser(interpolation=None)
             cfg.read_string(pre)
+            old = {s: dict(cfg[s]) for s in ('WinSize', 'ClassListState', 'ReaderSettings') if s in cfg}  # 落盘前旧值 供日志diff
             if 'WinSize' not in cfg: cfg.add_section('WinSize')
             # 主窗停靠形态随局部保存落盘: 关闭时已按实际形态修正内存值, 重开不再读磁盘旧值
             cfg['WinSize']['class_list_docked'] = '1' if self.win_size._states.get('class_list_docked') == '1' else '0'
@@ -2776,7 +2835,8 @@ class ClassList:
                                      'replace_mode': '1' if _ps.get('replace_mode') else '0',
                                      'global_match': '1' if _ps.get('global_match') else '0',
                                      'toc_mode': _ps.get('toc_mode') or 'collapsed',
-                                     'image_scope': 'chapter' if _ps.get('chapter_only') else 'global'}
+                                     'image_scope': 'chapter' if _ps.get('chapter_only') else 'global',
+                                     'toc_anchor': '1' if _ps.get('toc_anchor') else '0'}
             _rs = getattr(self, '_reader_settings', {})
             _pv = _rs.get('pinned')  # 缺失(从未切换)= '' 空值, 载入时据此恢复"未设置"状态(弹窗态默认置顶)
             cfg['ReaderSettings'] = {'reader_mode': '1' if _rs.get('reader_mode') else '0',
@@ -2795,7 +2855,10 @@ class ClassList:
                 # 规范化段边界: 丢掉段首分隔换行和历史累积的段尾空行, 段内规则间空行原样保留 → 重复保存幂等
                 out += '\n\n[RegexRules]\n' + '\n'.join(rules.lstrip('\n').splitlines()).rstrip()
             self.config_file.write_text(out + '\n', encoding='utf-8')
-            logger.info(f"搜索词条/预览窗保存(局部): {self.config_file}")
+            flat_old = {k: v for sec in old.values() for k, v in sec.items()}
+            flat_new = {k: v for sec in ('WinSize', 'ClassListState', 'ReaderSettings') for k, v in cfg[sec].items()}
+            changes = _local_mem_changes(flat_old, flat_new, self.read_terms)
+            logger.info(f"局部记忆已保存: {self.config_file} | " + ("; ".join(changes) if changes else "无变更"))
         except Exception as e: logger.error(f"保存搜索词条失败: {e}")
 
     def save_history_state_only(self):
@@ -2807,6 +2870,7 @@ class ClassList:
                 and ps.get('replace_mode') == base_s.get('replace_mode') and ps.get('global_match') == base_s.get('global_match')
                 and ps.get('toc_mode') == base_s.get('toc_mode')
                 and ps.get('chapter_only') == base_s.get('chapter_only')
+                and ps.get('toc_anchor') == base_s.get('toc_anchor')
                 # 双向比较: pinned 未设置(键缺失)→点过置顶(新增键)也算变化, 只遍历快照键会漏掉这种新增
                 and dict(rs) == dict(getattr(self, '_reader_state_snapshot', {}))
                 # 主窗停靠形态变化(手动停/弹, 或阅读窗让位后按弹出态关闭)也要落盘
@@ -6864,6 +6928,14 @@ class ClassList:
                     txt.clipboard_clear(); txt.clipboard_append(seg)
                     sl.config(text=f"已复制块 {len(seg)} 字符")
 
+                def _copy_sel():
+                    """复制文本选区(源码框当前选中的文字)。"""
+                    try: seg = txt.get("sel.first", "sel.last")
+                    except tk.TclError: return
+                    if not seg: return
+                    txt.clipboard_clear(); txt.clipboard_append(seg)
+                    sl.config(text=f"已复制选中 {len(seg)} 字符")
+
                 def _op_change_custom():
                     """自定义修改标签种类/属性。"""
                     item = simpledialog.askstring("改标签/属性",
@@ -6923,7 +6995,6 @@ class ClassList:
                     popup.configure(bg=POPUP_BG)
                     state["tag_popup"] = popup
                     state["tag_pinned"] = False  # 新弹窗重置固定态
-                    has_pair = bool(sel) and sel[2] is not None
 
                     def _close(_e=None, force=False):
                         """关闭标签操作弹窗(固定态除外)。"""
@@ -6941,12 +7012,18 @@ class ClassList:
                     # 按钮工厂: 无边框 左对齐 悬停高亮如右键菜单(始终绑command: 固定态弹窗随选中状态动态恢复可用)
                     def _mk_btn(parent, text, cmd=None, disabled=False):
                         """创建标签弹窗内的按钮。"""
-                        b = tk.Button(parent, text=text, relief="flat", bd=0,
-                            highlightthickness=0, anchor="w",
-                            padx=3, pady=1, bg=POPUP_BG,
-                            activebackground="#0078D4", activeforeground="white",
-                            disabledforeground="#999999")
-                        if cmd: b.config(command=cmd)
+                        # Label实现(无Tk按钮按下动画/位移); 悬停蓝底、禁用灰显
+                        b = tk.Label(parent, text=text, bd=0, highlightthickness=0, takefocus=0,
+                            anchor="w", padx=3, pady=1, bg=POPUP_BG, fg="#000000",
+                            disabledforeground="#999999", cursor="hand2")
+                        b._cmd = cmd
+                        def _click(_e, _b=b):
+                            """点击执行(禁用态不响应)。"""
+                            try:
+                                if str(_b.cget("state")) != "disabled" and _b._cmd:
+                                    _b._cmd()
+                            except tk.TclError: pass
+                        b.bind("<Button-1>", _click)
                         if disabled: b.config(state="disabled")
                         orig_fg = b.cget("fg")
                         def _ent(_e):
@@ -6963,8 +7040,14 @@ class ClassList:
                         b.bind("<Leave>", _lev)
                         return b
 
-                    # 依赖选中态的按钮(二元组: 按钮, 需求'sel'=有选中/'pair'=选中且带配对): 固定态随 tagsel 动态灰显/恢复
+                    # 依赖选中态的按钮(二元组: 按钮, 需求'tsel'=有文本选区/'sel'=有标签选中/'pair'=选中且带配对)
                     mutable = []
+                    def _needs_ok(needs, s):
+                        """按需求类型判断按钮是否可用。"""
+                        if needs == 'tsel':
+                            try: return bool(txt.tag_ranges("sel"))
+                            except tk.TclError: return False
+                        return bool(s) if needs == 'sel' else (bool(s) and s[2] is not None)
                     def _refresh_pinned():
                         """固定态下刷新标签弹窗内容。"""
                         tp = state.get("tag_popup")
@@ -6974,7 +7057,7 @@ class ClassList:
                         except tk.TclError: return
                         s = state.get("tagsel")
                         for b, needs in mutable:
-                            ok = bool(s) if needs == 'sel' else (bool(s) and s[2] is not None)
+                            ok = _needs_ok(needs, s)
                             try: b.config(state="normal" if ok else "disabled")
                             except tk.TclError: pass
                     state["refresh_popup"] = _refresh_pinned
@@ -7005,8 +7088,9 @@ class ClassList:
                     bf.grid(row=2, column=0, columnspan=max(col_idx, 1), sticky="ew", pady=(2, 2))  # 上留2px 下贴浮窗底边
                     rb = tk.Frame(bf, bg=POPUP_BG); rb.pack(fill="x")  # 横向填满: 左侧组靠左 取消/固定靠右
                     # ===== 底部按钮可调参数 =====
-                    BTN_TEXT = {"custom": "自定义", "del_tag": "删标签", "del_block": "删整块",
-                                "copy_block": "复制块", "cancel": "取消选中", "pin": "固定"}
+                    BTN_TEXT = {"copy_sel": "复制选中", "copy_block": "复制块",
+                                "del_tag": "删标签", "del_block": "删整块",
+                                "custom": "自定义", "cancel": "取消选中", "pin": "固定"}
                     BTN_TEXT_PAD_X = 3  # ttk主题自身留白 + 此值 ≈ 文字到边框2px
                     BTN_TEXT_PAD_TOP = 1  # 按钮内文字垂直居中
                     BTN_TEXT_PAD_BOTTOM = 1
@@ -7043,19 +7127,20 @@ class ClassList:
                     pin.bind("<Button-1>", _toggle_pin)
                     pin.pack(fill="both", expand=True, pady=1)  # 上下各缩1px 对齐ttk按钮可见面
                     pin_holder.configure(width=pin.winfo_reqwidth())
-                    _bottom_btn(BTN_TEXT["custom"], lambda: (_close(), _op_change_custom())).pack(side="left", padx=(0, BTN_GAP))
-                    # 操作按钮全集(右键/双击/固定态共用同一集合): 无选中/无配对灰显而非隐藏换文案
+                    # 操作按钮全集(右键/双击/固定态共用同一集合): 复制选中—复制块—删标签—删整块—自定义; 无对应选中则灰显
+                    mutable.append((_bottom_btn(BTN_TEXT["copy_sel"], _copy_sel), 'tsel'))  # 复制文本选区
+                    mutable[-1][0].pack(side="left", padx=(0, BTN_GAP))
+                    mutable.append((_bottom_btn(BTN_TEXT["copy_block"], _copy_block), 'sel'))  # 整块复制 换行自动转正则
+                    mutable[-1][0].pack(side="left", padx=(0, BTN_GAP))
                     mutable.append((_bottom_btn(BTN_TEXT["del_tag"], lambda: (_close(), _op_delete_tag_only())), 'pair'))
                     mutable[-1][0].pack(side="left", padx=(0, BTN_GAP))
                     mutable.append((_bottom_btn(BTN_TEXT["del_block"], lambda: (_close(), _op_delete_block())), 'sel'))
                     mutable[-1][0].pack(side="left", padx=(0, BTN_GAP))
-                    mutable.append((_bottom_btn(BTN_TEXT["copy_block"], _copy_block), 'sel'))  # 整块复制 换行自动转正则
-                    mutable[-1][0].pack(side="left", padx=(0, BTN_GAP))
+                    _bottom_btn(BTN_TEXT["custom"], lambda: (_close(), _op_change_custom())).pack(side="left", padx=(0, BTN_GAP))
                     mutable.append((_bottom_btn(BTN_TEXT["cancel"], lambda: (_close(), _clear_tagsel())), 'sel'))
                     mutable[-1][0].pack(side="right", padx=(0, 0))
                     for b, needs in mutable:  # 初始灰显(与_refresh_pinned同规则 基于本次sel)
-                        ok = bool(sel) if needs == 'sel' else has_pair
-                        if not ok: b.config(state="disabled")
+                        if not _needs_ok(needs, sel): b.config(state="disabled")
 
                     # 浮动拖动: 在空白/分隔区按住拖动移动弹窗(按钮点击不受影响)
                     drag = {"dx": 0, "dy": 0}
@@ -7306,7 +7391,7 @@ class ClassList:
                         return None
 
                 # ===== 图片解码(方案B): 复用image_converter.exe新增imgd子命令 输出二进制PPM(P6)到stdout =====
-                _IMG_EXE = _IMG_CONV_EXE  # 统一用模块级路径(打包取_MEIPASS 源码取本文件同目录)
+                _IMG_EXE = _IMG_CONV_EXE  # 统一用模块级路径(打包取本exe目录 源码取本文件同目录, 见_app_dir)
                 _IMG_NATIVE = ('.png', '.gif')  # Tk photo原生支持格式 直接文件加载(保alpha) 其余格式经imgd解码
                 photos = OrderedDict()  # 盒式规格PhotoImage LRU(阅读窗/面板/浮窗适配): cap 20=当前工作集(视口±滚过的章内图)
                 # 原尺寸照片独立小缓存: 只留当前工作集, 不囤积解码位图。
@@ -9210,24 +9295,39 @@ class ClassList:
 
                 def _hover_btn(w):
                     """平按钮划过变色(与删除引用同款): 进入蓝底白字 离开恢复进入前底色(全局按钮蓝/灰两态均可)
-                    基础色存控件属性 状态切换时由调用方同步更新该属性"""
+                    基础色存控件属性 状态切换时由调用方同步更新该属性。
+                    用Label实现文字按钮(见_mk_label_btn/_mk_img_b): 无Tk按钮的按下active色/浮雕/焦点框动画"""
                     def _enter(_e):
                         """鼠标进入按钮时高亮。"""
                         w._base_bg, w._base_fg = w.cget("bg"), w.cget("fg")
                         w.config(bg="#0078D4", fg="white")
                     w.bind("<Enter>", _enter)
-                    w.bind("<Leave>", lambda _e: w.config(bg=getattr(w, "_base_bg", IMG_POP_BG), fg=getattr(w, "_base_fg", "#555555")))
+                    w.bind("<Leave>", lambda _e: w.config(bg=getattr(w, "_base_bg", IMG_POP_BG),
+                                                            fg=getattr(w, "_base_fg", "#555555")))
+                    return w
+
+                def _mk_label_btn(parent, text, command=None, padx=1, pady=0,
+                                  bg=IMG_POP_BG, fg="#000000"):
+                    """浅色文字按钮(Label实现, 无按下动画/位移): 悬停蓝底; 状态配色改bg/fg/_base即可"""
+                    w = tk.Label(parent, text=text, bd=0, padx=padx, pady=pady,
+                                 highlightthickness=0, takefocus=0, bg=bg, fg=fg,
+                                 cursor="hand2" if command else "")
+                    _hover_btn(w)
+                    w._cmd = command
+                    if command is not None:
+                        w.bind("<Button-1>", lambda _e, _w=w: _w._cmd() if _w._cmd else None)
                     return w
 
                 def _mk_img_b(parent, text, cmd, side="left", padx=8, pady=2, outer_padx=3):
-                    """创建图片浮窗/面板的按钮。"""
-                    b = tk.Button(parent, text=text, relief="flat", bd=0, highlightthickness=0,
-                        padx=padx, pady=pady, bg=IMG_POP_BG, fg="#555555",
-                        activebackground="#0078D4", activeforeground="white", command=cmd)
+                    """创建图片浮窗/面板的按钮(Label实现, 无按下动画/位移)。"""
+                    b = tk.Label(parent, text=text, bd=0, highlightthickness=0, takefocus=0,
+                        padx=padx, pady=pady, bg=IMG_POP_BG, fg="#555555", cursor="hand2")
                     b._img_nav_btn = True
                     orig_fg = b.cget("fg")
+                    b._cmd = cmd
                     b.bind("<Enter>", lambda _e: b.config(bg="#0078D4", fg="white") if str(b.cget("state")) != "disabled" else None)
                     b.bind("<Leave>", lambda _e: b.config(bg=getattr(b, "_base_bg", IMG_POP_BG), fg=getattr(b, "_base_fg", orig_fg)))
+                    b.bind("<Button-1>", lambda _e: (b._cmd() if b._cmd else None))
                     b.pack(side=side, padx=outer_padx, pady=3)
                     return b
 
@@ -9239,10 +9339,9 @@ class ClassList:
                     """全局/章内切换按钮(面板与浮窗同款): 文字恒"全局" 蓝=全局 灰=章内
                     src="panel"/"float" 标记触发来源: 浮窗用各自ctx的fchapter_only 与面板互不干扰"""
                     chap = _float_chapter(ctx) if src == "float" else imgv["chapter_only"]
-                    b = _hover_btn(tk.Button(parent, text="全局", relief="flat", bd=0, padx=1, pady=0,
-                                             bg="#0078D4" if not chap else IMG_POP_BG,
-                                             fg="white" if not chap else "#555555",
-                                             command=lambda: _toggle_chapter(src, ctx)))
+                    b = _mk_label_btn(parent, "全局", lambda: _toggle_chapter(src, ctx), padx=1,
+                                      bg="#0078D4" if not chap else IMG_POP_BG,
+                                      fg="white" if not chap else "#555555")
                     b._scope_src = src
                     b._scope_ctx = ctx
                     imgv["scope_btns"].append(b)
@@ -9402,7 +9501,7 @@ class ClassList:
                                     _locate()
                     if not compact:  # 浮窗: → 右侧加"链接"开关
                         link_btn = _mk_img_b(bf, "链接", lambda: None, padx=2, pady=pady, outer_padx=1)
-                        link_btn.config(command=lambda: _toggle_img_link(ctx, link_btn))
+                        link_btn._cmd = lambda: _toggle_img_link(ctx, link_btn)
                         ctx["link_btn"] = link_btn
                         _set_link_btn(ctx, bool(ctx.get("link")))
                     sl = tk.Label(bf, text="", bg=IMG_POP_BG, fg="#777777")
@@ -9425,10 +9524,9 @@ class ClassList:
                     head = ttk.Frame(f); head.grid(row=0, column=0, sticky="ew", padx=(1, 2), pady=1)  # 靠左1px 贴合字体高度
                     lbl = tk.Label(head, text="未选中图片", bg="#F0F0F0", fg="#555555", anchor="w")
                     lbl.pack(side="left", fill="x", expand=True)
-                    _ip = _hover_btn(tk.Button(head, text="弹出", relief="flat", bd=0, padx=1, pady=0,
-                              bg=IMG_POP_BG, fg="#555555",
-                              command=lambda: _img_open_float(link_default=bool(imgv.get("link_mem", True))))  # 链接默认沿用会话记忆(默认True=现行为)
-                              ); _ip._img_pop = True
+                    _ip = _mk_label_btn(head, "弹出",
+                              lambda: _img_open_float(link_default=bool(imgv.get("link_mem", True))),  # 链接默认沿用会话记忆(默认True=现行为)
+                              padx=1, fg="#555555"); _ip._img_pop = True
                     _ip.pack(side="right")  # 先pack=更靠右
                     _make_scope_btn(head).pack(side="right", padx=(0, 1))  # 全局按钮恢复在弹出左侧 两标色间留1px
                     # 小请求高度: 经典PanedWindow按请求尺寸初分, 60保证目录占大头
@@ -10017,24 +10115,34 @@ class ClassList:
                         logger.warning(f"目录解析失败: {ex}")
                     return bool(toc["entries"])
 
+                def _apply_toc_highlight(idx=None):
+                    """按「锚点」开关标黄当前锚点行; 关闭时只清标黄(跳转定位不受影响)。"""
+                    txt.tag_remove("tocline", "1.0", "end")
+                    if not self._toc_anchor_mem: return
+                    if idx is None: idx = toc.get("anchor_tk_idx")
+                    if not idx: return
+                    line = str(idx).split('.')[0]
+                    txt.tag_config("tocline", background=_TOC_HL_BG)
+                    txt.tag_add("tocline", f"{line}.0", f"{line}.end")
+                    txt.tag_lower("tocline")  # 让选中/匹配高亮优先于底色
+                    try: _fix_fg_contrast()  # 标黄行与前景标色(灰字)相交处: 前景自动加深保可读
+                    except NameError: pass  # 首次调用早于染色层定义(闭包未就绪): 跳过
+
                 def _toc_jump(href):
-                    """目录跳转: 加载href对应文件并标黄锚点所在行
+                    """目录跳转: 加载href对应文件并定位锚点; 标黄由「锚点」开关控制
                     无锚点(表紙/目次/奥付等整文件条目)或锚点在正文里找不到时不标黄(原兜底会误标<div class="main">这类结构行)"""
                     fp, _, anch = href.partition('#')
                     def _locate():
-                        """跳转到锚点所在文件并标黄该行。"""
-                        txt.tag_remove("tocline", "1.0", "end")  # 每次跳转清除上次锚点行标黄
+                        """跳转到锚点所在文件并按开关标黄该行。"""
+                        toc["anchor_tk_idx"] = None
                         if not anch: return  # 无锚点: 只加载文件, 不标黄
                         content = txt.get("1.0", "end-1c")
                         m = re.search(r'id\s*=\s*["\']%s["\']' % re.escape(anch), content, re.I)
                         if not m: return  # 锚点不存在(死锚点): 不标黄
                         idx = to_tk_idx(m.start(), content)
-                        line = str(idx).split('.')[0]
-                        txt.tag_config("tocline", background="#FFF2A8")  # 淡黄整行
-                        txt.tag_add("tocline", f"{line}.0", f"{line}.end")
-                        txt.tag_lower("tocline")  # 让选中/匹配高亮优先于底色
-                        try: _fix_fg_contrast()  # 黄行与前景标色(灰字)相交处: 前景自动加深保可读
-                        except NameError: pass  # 首次调用早于染色层定义(闭包未就绪): 跳过
+                        toc["anchor_tk_idx"] = idx
+                        if not self._toc_anchor_mem: return  # 锚点跳转关: 只加载文件, 不定位不标黄
+                        _apply_toc_highlight(idx)
                         txt.see(idx)
                         # 阅读窗只跟着滚动定位, 不标选区/游标: 目录跳转是"跳到某处",
                         # 不该在阅读窗留下一个字符的选中色块(那也是看着像"选错了"的源头)
@@ -10172,14 +10280,13 @@ class ClassList:
                     f.rowconfigure(1, weight=1); f.columnconfigure(0, weight=1)
                     head = ttk.Frame(f); head.grid(row=0, column=0, sticky="ew", padx=(1, 2), pady=1)  # 靠左1px 贴合字体高度
                     # 展开态折叠入口=「目录」按钮(与检查/弹出同款平按钮hover样式) padx=0贴左边框
-                    toc_lbl = _hover_btn(tk.Button(head, text="目录", relief="flat", bd=0, padx=0, pady=0,
-                                                   bg=IMG_POP_BG, fg="#000000", command=_toggle_sidebar))
+                    toc_lbl = _mk_label_btn(head, "目录", _toggle_sidebar, padx=0, fg="#000000")
                     toc["head_lbl"] = toc_lbl
                     toc_lbl.pack(side="left")
-                    _hover_btn(tk.Button(head, text="停靠" if toc["mode"] == "float" else "弹出", relief="flat", bd=0, padx=1, pady=0,
-                              bg=IMG_POP_BG, fg="#000000", command=_pop_toc)).pack(side="right")  # 弹出在最右
-                    _hover_btn(tk.Button(head, text="检查", relief="flat", bd=0, padx=1, pady=0,
-                              bg=IMG_POP_BG, fg="#000000", command=_check_refs)).pack(side="right", padx=(0, 1))  # 检查在弹出左侧 标色间留1px
+                    _mk_label_btn(head, "停靠" if toc["mode"] == "float" else "弹出", _pop_toc,
+                                  padx=1, fg="#000000").pack(side="right")  # 弹出在最右
+                    _mk_label_btn(head, "检查", _check_refs, padx=1,
+                                  fg="#000000").pack(side="right", padx=(0, 1))  # 检查在弹出左侧 标色间留1px
                     tf = ttk.Frame(f); tf.grid(row=1, column=0, sticky="nsew", pady=2)  # 无padx: 标题列贴最左
                     tree = ttk.Treeview(tf, columns=("t", "h"), show="headings", selectmode="browse", height=6)  # 默认10行请求高度会把停靠布局下方图片面板挤没
                     # show="headings"隐藏#0树列: 消除树形默认缩进(标题几贴左缘) 层级用全角空格前缀 标题改入t列
@@ -10253,6 +10360,28 @@ class ClassList:
                     src_cb.set(toc["source"] or "")
                     src_cb.pack(side="left")
                     src_cb.bind("<<ComboboxSelected>>", lambda e: _set_source(src_cb.get()))
+                    def _sync_anchor_btns(on):
+                        """所有目录面板的锚点按钮同步配色: 蓝底白字=开 灰底=关(_base供_hover_btn离开恢复)"""
+                        bg, fg = ("#0078D4", "white") if on else (IMG_POP_BG, "#555555")
+                        self._toc_anchor_btns[:] = [b for b in self._toc_anchor_btns
+                                                     if b.winfo_exists()]
+                        for b in self._toc_anchor_btns:
+                            try:
+                                b.config(bg=bg, fg=fg)
+                                b._base_bg, b._base_fg = bg, fg
+                            except tk.TclError:
+                                pass
+                    def _toggle_anchor():
+                        """切换目录锚点跳转(局部记忆), 立即作用到当前已定位的锚点。"""
+                        self._toc_anchor_mem = not self._toc_anchor_mem
+                        self._persist_search_state['toc_anchor'] = self._toc_anchor_mem
+                        _sync_anchor_btns(self._toc_anchor_mem)
+                        _apply_toc_highlight()
+                    anchor_btn = _mk_label_btn(bot, "锚点跳转", _toggle_anchor, padx=2, fg="#555555")
+                    anchor_btn.pack(side="left", padx=(2, 0))
+                    self._toc_anchor_btns.append(anchor_btn)
+                    toc["anchor_btn"] = anchor_btn
+                    _sync_anchor_btns(self._toc_anchor_mem)
                     ttk.Label(bot, text=f"{len(toc['entries'])}条").pack(side="right")
                     toc["src_cb"] = src_cb
                     _render_toc()
@@ -10900,7 +11029,7 @@ class ClassList:
                         _drag["on"] = False
                     def _bind_drag(w):
                         """递归给浮窗控件绑定拖动。"""
-                        if not isinstance(w, tk.Button) and w is not st:
+                        if not isinstance(w, tk.Button) and not hasattr(w, "_cmd") and w is not st:
                             w.bind("<Button-1>", _drag_start, add="+")
                             w.bind("<B1-Motion>", _drag_move, add="+")
                             w.bind("<ButtonRelease-1>", _drag_end, add="+")
@@ -11141,7 +11270,7 @@ class ClassList:
                     except tk.TclError:
                         tr = ()
                     for k in range(0, len(tr) - 1, 2):
-                        bg_ranges.append((_tk_off(tr[k]), _tk_off(tr[k + 1]), '#FFF2A8'))
+                        bg_ranges.append((_tk_off(tr[k]), _tk_off(tr[k + 1]), _TOC_HL_BG))
                     if not bg_ranges:
                         return
                     # 前景标色与每个浅底区间求交(区间表都已合并有序, 双指针足够; 量级<2千)
